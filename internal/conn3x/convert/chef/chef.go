@@ -49,6 +49,9 @@ var props = map[string]map[string]bool{
 		"guard_interpreter", "sensitive", "action"),
 	"bash": set("code", "flags", "interpreter", "creates", "cwd", "environment", "user", "group", "returns", "umask", "live_stream",
 		"timeout", "guard_interpreter", "sensitive", "action"),
+	"user": set("username", "uid", "gid", "home", "shell", "comment", "system", "manage_home", "password", "sensitive",
+		"salt", "iterations", "non_unique", "force", "expire_date", "inactive", "action"),
+	"group": set("group_name", "gid", "system", "members", "excluded_members", "append", "non_unique", "comment", "action"),
 }
 
 func init() {
@@ -102,8 +105,11 @@ type conv struct {
 	books map[string]*book
 	seen  map[string]bool
 	used  map[string]int
-	body  *hclwrite.Body
-	heads []string // TODO(convert) lines on files Chef loads before any recipe
+	// accounts are the users and groups resources are for, as "user NAME",
+	// with where the first resource for each is.
+	accounts map[string]string
+	body     *hclwrite.Body
+	heads    []string // TODO(convert) lines on files Chef loads before any recipe
 	// items are the resources of the run, in order; whole are the recipes
 	// left for review as a whole, with their TODO(convert) lines.
 	items []item
@@ -652,7 +658,8 @@ func (g given) left() string {
 }
 
 // nameProp is the property a resource's name stands in for, when unset.
-var nameProp = map[string]string{"package": "package_name", "service": "service_name", "link": "target_file"}
+var nameProp = map[string]string{"package": "package_name", "service": "service_name", "link": "target_file",
+	"user": "username", "group": "group_name"}
 
 // stepOf is the step for s, or why s stays for review.
 func (c *conv) stepOf(rel string, s ruby.Stmt) (step, string) {
@@ -727,6 +734,18 @@ func (c *conv) stepOf(rel string, s ruby.Stmt) (step, string) {
 	if convert.SecretValue.MatchString(name) || convert.SecretValue.MatchString(s.Args[0].Str) {
 		return step{}, "has a name that looks like it holds a secret, such as a password in a URL; move the secret out of it"
 	}
+	if s.Name == "user" || s.Name == "group" {
+		// A second resource for one account, by title or by username or
+		// group_name, would make a second step undoing the first.
+		key := s.Name + " " + name
+		if first, ok := c.accounts[key]; ok {
+			return step{}, fmt.Sprintf("is for the same %s as the resource at %s, and two steps for one %s would each undo what the other sets; make them one resource", s.Name, first, s.Name)
+		}
+		if c.accounts == nil {
+			c.accounts = map[string]string{}
+		}
+		c.accounts[key] = fmt.Sprintf("%s line %d", rel, s.Line)
+	}
 	var st step
 	var why string
 	switch s.Name {
@@ -736,6 +755,10 @@ func (c *conv) stepOf(rel string, s ruby.Stmt) (step, string) {
 	case "service":
 		st.block = "service"
 		st.attrs, why = svc(name, actions)
+	case "user":
+		st, why = userStep(name, actions, g)
+	case "group":
+		st, why = groupStep(name, actions, g)
 	default:
 		st, why = c.fileStep(s.Name, s.Args[0].Str, name, rel, actions, g)
 	}
