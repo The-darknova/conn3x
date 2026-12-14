@@ -9,6 +9,7 @@
 package jinja
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"slices"
@@ -426,8 +427,20 @@ func (w *writer) text(s string) {
 	if r, _ := utf8.DecodeRuneInString(s); w.directive && !PySpace(r) {
 		w.newline()
 	}
+	if s[0] == '{' {
+		w.guard()
+	}
 	w.out = append(w.out, strings.NewReplacer("${", "$${", "%{", "%%{").Replace(s)...)
 	w.directive = false
+}
+
+// guard writes the $ and % the output ends in, which are text, as an
+// interpolation of their own, so what's written next can't join them
+// into a ${ or %{ sequence or one of HCL's $${ and %%{ escapes.
+func (w *writer) guard() {
+	if run := string(w.out[len(bytes.TrimRight(w.out, "$%")):]); run != "" {
+		w.out = append(w.out[:len(w.out)-len(run)], `${"`+run+`"}`...)
+	}
 }
 
 // newline ends the directive just written with ~} and a line break.
@@ -437,15 +450,14 @@ func (w *writer) newline() {
 }
 
 // open writes a ${ or %{ sequence. Text that ends in the same $ or %
-// would make it $${ or %%{, which HCL reads as an escape, so those are
-// written as an interpolation of their own.
+// would make it $${ or %%{, which HCL reads as an escape, so guard
+// rewrites it.
 func (w *writer) open(seq string) {
 	if w.directive {
 		w.newline()
 	}
-	run := len(w.out) - len(strings.TrimRight(string(w.out), seq[:1]))
-	if run > 0 {
-		w.out = append(w.out[:len(w.out)-run], `${"`+strings.Repeat(seq[:1], run)+`"}`...)
+	if bytes.HasSuffix(w.out, []byte(seq[:1])) {
+		w.guard()
 	}
 	w.out = append(w.out, seq...)
 	w.directive = seq[0] == '%'

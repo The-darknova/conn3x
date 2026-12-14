@@ -55,22 +55,30 @@ func render(nodes []Node[struct{}], vals map[string]string, b *strings.Builder) 
 	}
 }
 
-// TestLexMatchesJinja parses each template in testdata/lex.jinja.json
-// under each trim_blocks and lstrip_blocks setting and compares what it
-// renders to with what Jinja 3.1.6 rendered (see lex.gen.py).
-func TestLexMatchesJinja(t *testing.T) {
+type lexCase struct {
+	Template string
+	Rendered map[string]string
+}
+
+// lexCases reads testdata/lex.jinja.json.
+func lexCases(t *testing.T) []lexCase {
+	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "lex.jinja.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cases []struct {
-		Template string
-		Rendered map[string]string
-	}
+	var cases []lexCase
 	if err := json.Unmarshal(b, &cases); err != nil {
 		t.Fatal(err)
 	}
-	for i, c := range cases {
+	return cases
+}
+
+// TestLexMatchesJinja parses each template in testdata/lex.jinja.json
+// under each trim_blocks and lstrip_blocks setting and compares what it
+// renders to with what Jinja 3.1.6 rendered (see lex.gen.py).
+func TestLexMatchesJinja(t *testing.T) {
+	for i, c := range lexCases(t) {
 		for _, trim := range []bool{false, true} {
 			for _, lstrip := range []bool{false, true} {
 				key := map[bool]string{false: "False", true: "True"}
@@ -80,7 +88,7 @@ func TestLexMatchesJinja(t *testing.T) {
 					t.Fatalf("template %d: %s", i, why)
 				}
 				var got strings.Builder
-				render(nodes, map[string]string{"v": "V"}, &got)
+				render(nodes, map[string]string{"v": "V", "b": "{1 + 1}", "d": "$"}, &got)
 				if got.String() != want {
 					t.Errorf("template %d, trim_blocks %v, lstrip_blocks %v: got %q, Jinja rendered %q", i, trim, lstrip, got.String(), want)
 				}

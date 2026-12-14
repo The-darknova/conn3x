@@ -70,5 +70,149 @@
    "True,False": " \t    ",
    "True,True": "  "
   }
+ },
+ {
+  "template": "a ${# c #}{1 + 1} b\nc %{# c #}{ for i in [1, 2] }X%{# c #}{ endfor } d\n",
+  "rendered": {
+   "False,False": "a ${1 + 1} b\nc %{ for i in [1, 2] }X%{ endfor } d\n",
+   "False,True": "a ${1 + 1} b\nc %{ for i in [1, 2] }X%{ endfor } d\n",
+   "True,False": "a ${1 + 1} b\nc %{ for i in [1, 2] }X%{ endfor } d\n",
+   "True,True": "a ${1 + 1} b\nc %{ for i in [1, 2] }X%{ endfor } d\n"
+  }
+ },
+ {
+  "template": "$${# c #}{v} %%{# c #}{v} $%{# c #}{v} %${# c #}{v}",
+  "rendered": {
+   "False,False": "$${v} %%{v} $%{v} %${v}",
+   "False,True": "$${v} %%{v} $%{v} %${v}",
+   "True,False": "$${v} %%{v} $%{v} %${v}",
+   "True,True": "$${v} %%{v} $%{v} %${v}"
+  }
+ },
+ {
+  "template": "${v}${# c #}{v} %{v}%{# c #}{v}",
+  "rendered": {
+   "False,False": "${v}${v} %{v}%{v}",
+   "False,True": "${v}${v} %{v}%{v}",
+   "True,False": "${v}${v} %{v}%{v}",
+   "True,True": "${v}${v} %{v}%{v}"
+  }
+ },
+ {
+  "template": "${% block k %}{v}{% endblock %} %{% block m %}{v}{% endblock %}",
+  "rendered": {
+   "False,False": "${v} %{v}",
+   "False,True": "${v} %{v}",
+   "True,False": "${v} %{v}",
+   "True,True": "${v} %{v}"
+  }
+ },
+ {
+  "template": "$ {#- c -#} {v} %\n{%- block k -%}\n{v}{% endblock %}",
+  "rendered": {
+   "False,False": "${v} %{v}",
+   "False,True": "${v} %{v}",
+   "True,False": "${v} %{v}",
+   "True,True": "${v} %{v}"
+  }
+ },
+ {
+  "template": "${# c #}\n{v} %{% block k %}\n{v}{% endblock %}",
+  "rendered": {
+   "False,False": "$\n{v} %\n{v}",
+   "False,True": "$\n{v} %\n{v}",
+   "True,False": "${v} %{v}",
+   "True,True": "${v} %{v}"
+  }
+ },
+ {
+  "template": "${% if y %}n{% endif %}{v} %{% if y %}n{% else %}{v}{% endif %}",
+  "rendered": {
+   "False,False": "${v} %{v}",
+   "False,True": "${v} %{v}",
+   "True,False": "${v} %{v}",
+   "True,True": "${v} %{v}"
+  }
+ },
+ {
+  "template": "${% if x %}{v}{% endif %} {% if x %}%{% endif %}{v}",
+  "rendered": {
+   "False,False": "${v} %{v}",
+   "False,True": "${v} %{v}",
+   "True,False": "${v} %{v}",
+   "True,True": "${v} %{v}"
+  }
+ },
+ {
+  "template": "{% if y %}${% elif x %}%{% endif %}{v}",
+  "rendered": {
+   "False,False": "%{v}",
+   "False,True": "%{v}",
+   "True,False": "%{v}",
+   "True,True": "%{v}"
+  }
+ },
+ {
+  "template": "${{ b }} %{{ b }} {{ d }}{v} $${{ v }} $%{{ v }}",
+  "rendered": {
+   "False,False": "${1 + 1} %{1 + 1} ${v} $$V $%V",
+   "False,True": "${1 + 1} %{1 + 1} ${v} $$V $%V",
+   "True,False": "${1 + 1} %{1 + 1} ${v} $$V $%V",
+   "True,True": "${1 + 1} %{1 + 1} ${v} $$V $%V"
+  }
+ },
+ {
+  "template": "{% for i in xs %}{v}${% endfor %} %{% for i in xs %}{ {% endfor %}",
+  "rendered": {
+   "False,False": "{v}${v}$ %{ { ",
+   "False,True": "{v}${v}$ %{ { ",
+   "True,False": "{v}${v}$ %{ { ",
+   "True,True": "{v}${v}$ %{ { "
+  }
+ },
+ {
+  "template": "$%{% if x %}a{% endif %} %${{ v }} %%{% if x %}a{% endif %}",
+  "rendered": {
+   "False,False": "$%a %$V %%a",
+   "False,True": "$%a %$V %%a",
+   "True,False": "$%a %$V %%a",
+   "True,True": "$%a %$V %%a"
+  }
+ },
+ {
+  "template": "${a} %{b} $${c} %%{d} $%{e} %${f} $$${g}",
+  "rendered": {
+   "False,False": "${a} %{b} $${c} %%{d} $%{e} %${f} $$${g}",
+   "False,True": "${a} %{b} $${c} %%{d} $%{e} %${f} $$${g}",
+   "True,False": "${a} %{b} $${c} %%{d} $%{e} %${f} $$${g}",
+   "True,True": "${a} %{b} $${c} %%{d} $%{e} %${f} $$${g}"
+  }
+ },
+ {
+  "template": "${# c #}a %{# c #}b $",
+  "rendered": {
+   "False,False": "$a %b $",
+   "False,True": "$a %b $",
+   "True,False": "$a %b $",
+   "True,True": "$a %b $"
+  }
+ },
+ {
+  "template": "a %",
+  "rendered": {
+   "False,False": "a %",
+   "False,True": "a %",
+   "True,False": "a %",
+   "True,True": "a %"
+  }
+ },
+ {
+  "template": "a $$",
+  "rendered": {
+   "False,False": "a $$",
+   "False,True": "a $$",
+   "True,False": "a $$",
+   "True,True": "a $$"
+  }
  }
 ]
