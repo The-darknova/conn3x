@@ -454,3 +454,87 @@ func TestConvertChef(t *testing.T) {
 		t.Fatalf("exited %d: %s", code, errOut.String())
 	}
 }
+
+// writeFiles writes every file under its own name, whatever the names,
+// touches no file it wasn't given, and leaves no temporary file behind.
+func TestWriteFilesNames(t *testing.T) {
+	dir := t.TempDir()
+	mine := filepath.Join(dir, "files", "a", "default", ".conn3x-convert-app.conf")
+	if err := os.MkdirAll(filepath.Dir(mine), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mine, []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		"files/b/.conn3x-convert-app.conf": []byte("x\n"),
+		"files/b/app.conf":                 []byte("y\n"),
+		"files/a/default/app.conf":         []byte("z\n"),
+	}
+	if err := writeFiles(files, dir); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{
+		"files/b/.conn3x-convert-app.conf":         "x\n",
+		"files/b/app.conf":                         "y\n",
+		"files/a/default/app.conf":                 "z\n",
+		"files/a/default/.conn3x-convert-app.conf": "mine\n",
+	} {
+		if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p))); err != nil || string(b) != want {
+			t.Errorf("%s: %v %q", p, err, b)
+		}
+	}
+	for _, d := range []string{"files/b", "files/a/default"} {
+		if ents, _ := os.ReadDir(filepath.Join(dir, d)); len(ents) != 2 {
+			t.Errorf("%s holds %v", d, ents)
+		}
+	}
+	// An error that isn't a link out of the directory doesn't say it is.
+	if err := os.Mkdir(filepath.Join(dir, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFiles(map[string][]byte{"x": []byte("y\n")}, dir); err == nil || strings.Contains(err.Error(), "outside the directory") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The files cookbook_file copies are written beside the circuit with -out,
+// and named in a warning without it.
+func TestConvertChefFiles(t *testing.T) {
+	books := "../../internal/conn3x/convert/chef/testdata/cookbooks"
+	var out, errOut bytes.Buffer
+	if code := runConvertChef(filepath.Join(books, "written"), "", "", "", &out, &errOut); code != 0 || !strings.HasPrefix(errOut.String(), "Warning: the circuit reads 2 files its cookbook_file resources copy") {
+		t.Fatalf("exited %d: %s", code, errOut.String())
+	}
+	dir := t.TempDir()
+	errOut.Reset()
+	if code := runConvertChef(filepath.Join(books, "written"), "", "", filepath.Join(dir, "written.tf"), &out, &errOut); code != 0 {
+		t.Fatalf("exited %d: %s", code, errOut.String())
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "files", "written", "default", "motd")); err != nil || string(b) != "Managed by Cinc, then by Conn3x.\n" {
+		t.Fatalf("%v: %q", err, b)
+	}
+	// A file already there with other content stops the run.
+	if err := os.WriteFile(filepath.Join(dir, "files", "written", "root.conf"), []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	errOut.Reset()
+	if code := runConvertChef(filepath.Join(books, "written"), "", "", filepath.Join(dir, "again.tf"), &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "already exists with other content") {
+		t.Fatalf("exited %d: %s", code, errOut.String())
+	}
+	// A link in the output directory leads no write out of it.
+	dir, victim := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "files", "written"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, "files", "written", "default")); err != nil {
+		t.Fatal(err)
+	}
+	errOut.Reset()
+	if code := runConvertChef(filepath.Join(books, "written"), "", "", filepath.Join(dir, "written.tf"), &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "the converter writes nothing outside the directory it converts into") {
+		t.Fatalf("exited %d: %s", code, errOut.String())
+	}
+	if ents, _ := os.ReadDir(victim); len(ents) != 0 {
+		t.Fatalf("wrote %v outside the directory", ents)
+	}
+}

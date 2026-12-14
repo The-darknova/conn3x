@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -129,7 +130,7 @@ Exits 0 when every key converted, 3 when some need review, and 1 on errors.`,
 
 COOKBOOK_DIR is a cookbook, with metadata.rb. -recipe names the recipe, as nginx or nginx::conf, nginx::default when it's left out. include_recipe splices the included recipe in where it's called, and a recipe already included adds nothing, as Chef does. The cookbooks metadata.rb depends on are found in -cookbook-path, a list of directories, or beside COOKBOOK_DIR without it; nothing is downloaded. Hosts are a variable to set.
 
-Today the resources that convert are package, with package_name and action :install, :upgrade, :remove or :nothing, and service, with service_name and action :start, :stop, :enable, :disable or :nothing, on systemd hosts. A resource of these with any other value, such as a version, a node attribute it reads, or action :restart, stays for review on its own.
+Today the resources that convert are package, with package_name and action :install, :upgrade, :remove or :nothing, and service, with service_name and action :start, :stop, :enable, :disable or :nothing, on systemd hosts; file, with content, and cookbook_file, with a source found only in files/default/ or files/, each a file step; remote_file, with an http or https source and a 64-digit SHA-256 checksum, a download step; directory, with recursive; and link, a symbolic one, with to. Each takes path, owner, group and mode, but link takes no owner, group or mode, and action :create, :delete or :nothing, but remote_file takes no :delete. -out writes the files cookbook_file copies to files/COOKBOOK/ beside the circuit, which reads them with file(). A resource of these with any other value, such as a version, a node attribute it reads, or action :restart, stays for review on its own. Where Chef and a step differ, as without mode, where Chef leaves an existing file's mode and a step sets 0644, or 0755 for a directory, the step gets a TODO(convert) note.
 
 A recipe is read, not run, so a call the converter doesn't know could add, drop or change any resource as Chef compiles the run, in that recipe or any other: another resource, a property, a guard or notification, an if, setting a node attribute, or Ruby such as send or eval. Any of these, at any depth, leaves the whole file for review, and then no recipe of the run converts. So does Ruby Chef loads into every run before any recipe, from each cookbook of the run: libraries, custom resources, definitions, Ohai plugins, an attribute file, in attributes/ or attributes.rb, that does more than set attributes, a subdirectory of attributes/ or recipes/, a recipe.rb or other recipe at the cookbook's top, a YAML or JSON recipe, a link to a directory such as recipes/ or attributes/, which Chef doesn't look in, or a metadata.rb the converter doesn't follow. Every file read must be in its cookbook's directory: a link out of it, or a FIFO or device, is an error.
 
@@ -171,9 +172,14 @@ func runConvertChef(dir, recipe, path, out string, stdout, stderr io.Writer) int
 	res, err := chef.Convert(dir, recipe, dirs)
 	switch {
 	case err == nil && out == "":
+		if len(res.Files) > 0 {
+			fmt.Fprintf(stderr, "Warning: the circuit reads %d files its cookbook_file resources copy from the cookbooks' files/, from files/ beside it; convert with -out to write them there.\n", len(res.Files))
+		}
 		_, err = stdout.Write(res.HCL)
 	case err == nil:
-		err = writeNew(out, res.HCL, 0o644)
+		if err = writeFiles(res.Files, filepath.Dir(out)); err == nil {
+			err = writeNew(out, res.HCL, 0o644)
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %s\n", err)
@@ -274,42 +280,81 @@ func runConvertSaltGrains(dir, sls, roster, pillar, master, grains, out string, 
 
 // writeFiles writes the files a circuit reads beside it. Each is checked
 // before any is written: one already there with other content may be
-// someone's own, so it stops the run instead of being replaced.
+// someone's own, so it stops the run instead of being replaced. Everything
+// goes through dir as an os.Root, so a link already in it, such as a
+// files/ that points elsewhere, can't lead a write out of it.
 func writeFiles(files map[string][]byte, dir string) error {
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	for _, p := range paths {
-		path := filepath.Join(dir, filepath.FromSlash(p))
-		if have, err := os.ReadFile(path); err == nil && !bytes.Equal(have, files[p]) {
-			return fmt.Errorf("%s already exists with other content; move it aside, or convert into another directory", path)
-		}
+	if len(paths) == 0 {
+		return nil
 	}
 	// dir itself, if new, is made as before, not with pillar's mode.
-	if len(paths) > 0 {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	for _, p := range paths {
+		have, err := r.ReadFile(filepath.FromSlash(p))
+		switch {
+		case err == nil && !bytes.Equal(have, files[p]):
+			return fmt.Errorf("%s already exists with other content; move it aside, or convert into another directory", filepath.Join(dir, filepath.FromSlash(p)))
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return rootErr(filepath.Join(dir, filepath.FromSlash(p)), err)
 		}
 	}
 	for _, p := range paths {
-		path := filepath.Join(dir, filepath.FromSlash(p))
+		rel := filepath.FromSlash(p)
 		// Salt's pillar, under pillar/, may hold secrets the converter
 		// didn't spot: only its owner reads it.
 		dirMode, mode := os.FileMode(0o755), os.FileMode(0o644)
 		if strings.HasPrefix(p, "pillar/") {
 			dirMode, mode = 0o700, 0o600
 		}
-		err := os.MkdirAll(filepath.Dir(path), dirMode)
+		if err := r.MkdirAll(filepath.Dir(rel), dirMode); err != nil {
+			return rootErr(filepath.Join(dir, rel), err)
+		}
+		// Written beside its path under a random name, made new, and
+		// renamed over it, as writeNew does with CreateTemp: a fixed name
+		// could be one of the files written, or one of the user's.
+		tmp := filepath.Join(filepath.Dir(rel), ".conn3x-convert-"+rand.Text())
+		f, err := r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(files[p])
 		if err == nil {
-			err = writeNew(path, files[p], mode)
+			err = f.Chmod(mode)
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = r.Rename(tmp, rel)
 		}
 		if err != nil {
+			_ = r.Remove(tmp)
 			return err
 		}
 	}
 	return nil
+}
+
+// rootErr is err, from os.Root on path, saying why when the path leads
+// out of the directory. os.Root's error for that isn't exported, so its
+// text is matched.
+func rootErr(path string, err error) error {
+	if strings.Contains(err.Error(), "path escapes from parent") {
+		return fmt.Errorf("%s: %w; the converter writes nothing outside the directory it converts into", path, err)
+	}
+	return err
 }
 
 func runConvert(playbook, inventory, out string, hostModules bool, stdout, stderr io.Writer) int {
