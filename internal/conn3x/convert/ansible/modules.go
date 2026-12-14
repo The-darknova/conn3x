@@ -3645,8 +3645,15 @@ func lvgModule(in *input) ([]step, string) {
 	// force only matters to Ansible when it removes a group.
 	in.ignore("force")
 	g := storage.VolumeGroup{Name: in.str("vg"), PVs: in.list("pvs")}
-	if err := g.Validate(); err != nil {
-		return nil, err.Error()
+	// A mark is a variable apply checks; the text around it is checked here.
+	filled := storage.VolumeGroup{Name: fillMarks(g.Name, "conn3xvg")}
+	pairs := [][2]string{{filled.Name, g.Name}}
+	for i, pv := range g.PVs {
+		filled.PVs = append(filled.PVs, fillMarks(pv, fmt.Sprintf("/dev/conn3xpv%d", i)))
+		pairs = append(pairs, [2]string{filled.PVs[i], pv})
+	}
+	if err := filled.Validate(); err != nil {
+		return nil, quotedMarks(err, pairs...)
 	}
 	vals := make([]cty.Value, len(g.PVs))
 	for i, pv := range g.PVs {
@@ -3663,10 +3670,11 @@ func lvolModule(in *input) ([]step, string) {
 		return nil, "sets a size relative to the volume's current one, " + size + ", which would change it on every play; set the size it should be"
 	}
 	l := storage.LogicalVolume{VG: in.str("vg"), Name: in.str("lv"), Size: size, Force: in.bool("force", false)}
-	// Validate quotes the names with %q, which would show a mark as \x00…;
-	// a mark is a variable whose value is checked when the step runs.
-	if err := l.Validate(); err != nil && !strings.Contains(l.VG+l.Name, "\x00") {
-		return nil, err.Error()
+	// A mark is a variable apply checks; the text around it is checked here.
+	filled := l
+	filled.VG, filled.Name, filled.Size = fillMarks(l.VG, "conn3xvg"), fillMarks(l.Name, "conn3xlv"), fillMarks(l.Size, "1")
+	if err := filled.Validate(); err != nil {
+		return nil, quotedMarks(err, [2]string{filled.VG, l.VG}, [2]string{filled.Name, l.Name}, [2]string{filled.Size, l.Size})
 	}
 	// shrink only matters with force, which Conn3x's force covers.
 	if in.has("shrink") && !in.bool("shrink", true) {

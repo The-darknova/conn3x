@@ -8,6 +8,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -33,8 +34,31 @@ func readableReason(reason string) string {
 	reason = marks.ReplaceAllStringFunc(reason, func(mark string) string {
 		return "${" + mark[1:len(mark)-1] + "}"
 	})
-	// An unpaired mark, such as omitted's, has no reference to show.
+	// Any NUL left is unpaired and has no reference to show.
 	return strings.ReplaceAll(reason, "\x00", "")
+}
+
+// fillMarks puts with in place of each mark, so a module's own checks can
+// run on the text around a variable without failing on the variable.
+func fillMarks(s, with string) string {
+	return marks.ReplaceAllString(s, with)
+}
+
+// quotedMarks is the text of err, from checking values filled in place of
+// marks, with each filled value quoted as %q put back as the value it was
+// filled from, marks readable. filled pairs a filled value with its own,
+// and only values that held a mark are paired, each filled differently, so
+// the error names the argument that's really wrong.
+// shortcut: a literal "\x00" typed in the value reads as a mark here too;
+// input can't hold a NUL, and such a value fails the check either way.
+func quotedMarks(err error, filled ...[2]string) string {
+	s := err.Error()
+	for _, f := range filled {
+		if f[0] != f[1] {
+			s = strings.ReplaceAll(s, strconv.Quote(f[0]), strconv.Quote(f[1]))
+		}
+	}
+	return readableReason(strings.ReplaceAll(s, `\x00`, "\x00"))
 }
 
 // literalLoop reads loop: [a, b, ...]. It returns the reason when the loop
