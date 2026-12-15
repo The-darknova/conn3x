@@ -133,6 +133,11 @@ var chefResources = map[string]map[string]bool{}
 // leaves the whole file for review.
 var compileTime = set("hostname", "ohai_hint")
 
+// elsewhere are the resources Chef has for another platform only, which
+// Cinc fails the run at on Debian, as recorded in testdata/scope.cinc.json:
+// the steps after one convert, though Chef doesn't reach them there.
+var elsewhere = set("windows_feature")
+
 // always are what every resource takes in its block, which Chef has as
 // methods, not properties.
 var always = set("action", "not_if", "only_if", "notifies", "subscribes")
@@ -781,7 +786,11 @@ func (c *conv) recipe(cb, name string) error {
 		line, why = 1, fmt.Sprintf("brings what the loops of the run make to more than %d resources and attribute sets, or %d bytes, the most the converter expands, so no recipe of the run converts", maxResources, maxBytes)
 	} else if why != "" {
 		n := count(f.Stmts, false)
-		why = fmt.Sprintf("%s; that could add, drop or change resources in it or any recipe of the run, so the whole file, with %d %s, is left for review, and no recipe of the run converts", why, n, plural(n, "resource"))
+		held := fmt.Sprintf("%d %s", n, plural(n, "resource"))
+		if n > maxResources {
+			held = fmt.Sprintf("more than %d resources", maxResources)
+		}
+		why = fmt.Sprintf("%s; that could add, drop or change resources in it or any recipe of the run, so the whole file, with %s, is left for review, and no recipe of the run converts", why, held)
 	}
 	if why != "" {
 		c.whole = append(c.whole, convert.Issue{Task: "recipe[" + key + "]", File: rel, Line: line, Reason: why})
@@ -878,7 +887,8 @@ func checkStmts(ss []ruby.Stmt, top bool) (int, string) {
 }
 
 // count is the resources the reader saw in ss, to say how many a file
-// left for review holds, and with sets, the attributes it sets too.
+// left for review holds, and with sets, the attributes it sets too. It
+// stops at maxResources+1, so loops nested deep can't overflow it.
 func count(ss []ruby.Stmt, sets bool) int {
 	n := 0
 	for _, s := range ss {
@@ -895,6 +905,7 @@ func count(ss []ruby.Stmt, sets bool) int {
 		case s.Kind == ruby.Call && s.Name != "include_recipe", s.Kind == ruby.Assign && sets:
 			n++
 		}
+		n = min(n, maxResources+1)
 	}
 	return n
 }
@@ -1130,6 +1141,26 @@ func parse(s ruby.Stmt) (given, []string, []ruby.Stmt, string) {
 		}
 	}
 	return g, actions, guards, ""
+}
+
+// failsHere is whether Chef runs the item's action on every host, as Cinc's
+// record did: a platform branch or a guard can skip it, ignore_failure
+// carries on past it, and :nothing runs none.
+func failsHere(it item) bool {
+	if it.when != "" {
+		return false
+	}
+	for _, p := range it.s.Body {
+		switch p.Name {
+		case "not_if", "only_if", "ignore_failure":
+			return false
+		case "action":
+			if len(p.Args) != 1 || p.Args[0].Kind != ruby.Symbol || p.Args[0].Str == "nothing" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // stepOf is the step for s, or why s stays for review.
