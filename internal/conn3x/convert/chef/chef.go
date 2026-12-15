@@ -4,13 +4,15 @@
 // Package chef converts a Chef recipe, and the recipes it includes, into a
 // circuit, without running any Ruby. A file is read with the ruby reader,
 // and a recipe converts only when every call in it, at any depth, is one
-// the converter knows: include_recipe, and the resources with the
-// properties listed in props. Any other call could add,
-// drop or change resources as Chef runs it, so the whole file is left for
-// review, never just the call.
+// the converter knows: include_recipe, and resources Chef has, with
+// properties Chef has for them. A resource or property the converter
+// doesn't take leaves just that resource for review. Any other call could
+// add, drop or change resources as Chef runs it, so the whole file is
+// left for review, never just the call.
 package chef
 
 import (
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -80,6 +82,10 @@ var props = map[string]map[string]bool{
 }
 
 func init() {
+	for _, l := range strings.Split(strings.TrimSpace(resourcesTxt), "\n") {
+		f := strings.Fields(l)
+		chefResources[f[0]] = set(f[1:]...)
+	}
 	// A guard on any resource leaves just that resource for review, not
 	// the file, unless it's a block, and so does a notification the
 	// converter can't wire.
@@ -87,6 +93,34 @@ func init() {
 		p["not_if"], p["only_if"], p["notifies"], p["subscribes"], p["ignore_failure"] = true, true, true, true, true
 	}
 }
+
+// resources.txt is each name Cinc 19 finds a resource for on Linux, a
+// line each, with the properties of the resource it finds, as recorded in
+// testdata/scope.cinc.json.
+//
+//go:embed resources.txt
+var resourcesTxt string
+
+// chefResources are the properties of each resource Chef has. One the
+// converter doesn't take, or one setting a property the converter doesn't
+// take, is left for review on its own: a resource is compiled into the
+// run and converges after, and a property only holds a value, so neither
+// changes what the resources around it are compiled from. Any other name
+// could be Ruby that does, and so can a resource that converges while
+// Chef compiles the run: see compileTime.
+var chefResources = map[string]map[string]bool{}
+
+// compileTime are the resources whose compile_time defaults to true, as
+// recorded in testdata/scope.cinc.json. Such a resource, or any with
+// compile_time other than false, converges as Chef compiles the run, so
+// it can change what later resources read: hostname reloads Ohai, and a
+// resource reading node['hostname'] after it reads the new name. It
+// leaves the whole file for review.
+var compileTime = set("hostname", "ohai_hint")
+
+// always are what every resource takes in its block, which Chef has as
+// methods, not properties.
+var always = set("action", "not_if", "only_if", "notifies", "subscribes")
 
 func set(keys ...string) map[string]bool {
 	m := map[string]bool{}
@@ -693,10 +727,8 @@ func (c *conv) recipe(cb, name string) error {
 	}
 	f := ruby.Read(src)
 	line, why := c.check(f)
-	// Counted before the file is walked, so no loop is expanded past it.
 	ln, lb := loopCost(f.Stmts)
-	c.made.n, c.made.b, c.spent.n, c.spent.b = c.made.n+ln, c.made.b+lb, c.spent.n+ln, c.spent.b+lb
-	if why == "" && ln+lb > 0 && (c.spent.n > maxResources || c.spent.b > maxBytes) {
+	if why == "" && ln+lb > 0 && (c.spent.n+ln > maxResources || c.spent.b+lb > maxBytes) {
 		line, why = 1, fmt.Sprintf("brings what the loops of the run make to more than %d resources and attribute sets, or %d bytes, the most the converter expands, so no recipe of the run converts", maxResources, maxBytes)
 	} else if why != "" {
 		n := count(f.Stmts, false)
@@ -706,6 +738,9 @@ func (c *conv) recipe(cb, name string) error {
 		c.whole = append(c.whole, convert.Issue{Task: "recipe[" + key + "]", File: rel, Line: line, Reason: why})
 		return nil
 	}
+	// Charged only for a file that converts, before it's walked, so no
+	// loop is expanded past the budget.
+	c.made.n, c.made.b, c.spent.n, c.spent.b = c.made.n+ln, c.made.b+lb, c.spent.n+ln, c.spent.b+lb
 	return c.walk(rel, f.Stmts, "", "")
 }
 
@@ -742,13 +777,21 @@ func checkStmts(ss []ruby.Stmt, top bool) (int, string) {
 			if s.Block || len(s.Args) != 1 || !plain(s.Args[0]) || !recipeName.MatchString(s.Args[0].Str) {
 				return s.Line, "calls include_recipe with something other than one recipe's name"
 			}
-		case props[s.Name] == nil:
+		case props[s.Name] == nil && chefResources[s.Name] == nil:
 			return s.Line, does(s) + ", which the converter doesn't know"
 		default:
+			now, at := compileTime[s.Name], s.Line
 			for _, p := range s.Body {
-				if p.Kind != ruby.Call || !props[s.Name][p.Name] || p.Block {
+				if p.Kind != ruby.Call || p.Block || !props[s.Name][p.Name] && !chefResources[s.Name][p.Name] && !always[p.Name] {
 					return p.Line, fmt.Sprintf("%s in a %s block, which the converter doesn't know", does(p), s.Name)
 				}
+				// The last one set wins, as in Chef.
+				if p.Name == "compile_time" {
+					now, at = len(p.Args) != 1 || p.Args[0].Kind != ruby.Bool || p.Args[0].Bool, p.Line
+				}
+			}
+			if now {
+				return at, fmt.Sprintf("makes %s converge as Chef compiles the run, with compile_time, which can change what the resources after it read", s.Name)
 			}
 		}
 	}
@@ -765,6 +808,9 @@ func count(ss []ruby.Stmt, sets bool) int {
 			for _, b := range s.Branches {
 				n += count(b.Body, sets)
 			}
+		case s.Kind == ruby.Each && s.Args[0].Kind != ruby.Array:
+			// A refused loop, over items the reader can't count: once.
+			n += count(s.Body, sets)
 		case s.Kind == ruby.Each:
 			n += count(s.Body, sets) * len(s.Args[0].Items)
 		case s.Kind == ruby.Call && s.Name != "include_recipe", s.Kind == ruby.Assign && sets:
@@ -819,8 +865,11 @@ func plural(n int, s string) string {
 
 // commandLike is whether a resource's title is most often its command,
 // which can hold a secret no pattern spots, such as mysql -p's, so it's
-// never shown: the line says which resource it is.
-func commandLike(kind string) bool { return kind == "execute" || kind == "bash" }
+// never shown: the line says which resource it is. These are execute and
+// the resources Cinc 19 builds on it.
+func commandLike(kind string) bool { return commandKinds[kind] }
+
+var commandKinds = set("execute", "bash", "script", "ksh", "csh", "perl", "python", "ruby", "batch", "powershell_script")
 
 // taskOf is how a reason names s, as Chef does, type[name].
 func taskOf(s ruby.Stmt) string {
@@ -1006,6 +1055,14 @@ func parse(s ruby.Stmt) (given, []string, []ruby.Stmt, string) {
 
 // stepOf is the step for s, or why s stays for review.
 func (c *conv) stepOf(rel string, s ruby.Stmt) (step, string) {
+	if props[s.Name] == nil {
+		return step{}, "is a resource the converter doesn't convert yet"
+	}
+	for _, p := range s.Body {
+		if !props[s.Name][p.Name] {
+			return step{}, fmt.Sprintf("sets %s at line %d, which the converter doesn't convert yet", quote(p.Name), p.Line)
+		}
+	}
 	if len(s.Args) != 1 {
 		return step{}, fmt.Sprintf("names %d resources, where the converter takes one", len(s.Args))
 	}
