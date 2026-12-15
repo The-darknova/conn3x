@@ -4,7 +4,6 @@
 package ansible
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -32,13 +31,13 @@ func (c *converter) plainFacts() map[string]string {
 	r := c.role
 	candidates, count := map[string]string{}, map[string]int{}
 	registered := map[string]bool{}
-	files, _ := filepath.Glob(c.path("tasks/*"))
+	files := c.glob("tasks", "*")
 	sort.Strings(files)
 	for _, f := range files {
 		if ext := filepath.Ext(f); ext != ".yml" && ext != ".yaml" {
 			continue
 		}
-		src, err := os.ReadFile(f)
+		src, err := c.readFile(f)
 		var doc yaml.Node
 		if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 {
 			continue

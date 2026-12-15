@@ -108,7 +108,9 @@ var interp = regexp.MustCompile(`%\{([^{}]*)\}`)
 var moduleName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 type hiera struct {
-	repo   string
+	// root is the control repo, read through os.Root so that no link in it
+	// leads to a file outside it, which could be anything on the machine.
+	root   *os.Root
 	res    convert.Result
 	lines  []string          // hierarchy.yaml's layers, highest priority first
 	vars   map[string]string // placeholder: what fills it
@@ -144,13 +146,18 @@ func ConvertHiera(repo string) (convert.Result, error) {
 	} else if !st.IsDir() {
 		return convert.Result{}, fmt.Errorf("%s isn't a directory; give the control repo, an environment directory with hiera.yaml in it", repo)
 	}
-	h := &hiera{repo: repo, res: convert.Result{Unit: "Hiera key", Files: map[string][]byte{}}, vars: map[string]string{}, copied: map[string]bool{}}
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		return convert.Result{}, err
+	}
+	defer root.Close()
+	h := &hiera{root: root, res: convert.Result{Unit: "Hiera key", Files: map[string][]byte{}}, vars: map[string]string{}, copied: map[string]bool{}}
 	h.res.Notes = append(h.res.Notes, convert.Issue{Task: "global layer", File: "hiera.yaml", Reason: GlobalLayer})
 	mods, err := h.modules()
 	if err != nil {
 		return convert.Result{}, err
 	}
-	if _, err := os.Lstat(filepath.Join(repo, "hiera.yaml")); err == nil {
+	if _, err := root.Lstat("hiera.yaml"); err == nil {
 		err = h.layer("", "")
 		if err != nil {
 			return convert.Result{}, err
@@ -219,8 +226,10 @@ func convertComment(b *bytes.Buffer, text string) {
 func (h *hiera) modules() ([]string, error) {
 	modulepath := "modules:$basemodulepath"
 	conf := "environment.conf"
-	b, err := os.ReadFile(filepath.Join(h.repo, conf))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	b, err := h.root.ReadFile(conf)
+	if convert.LinkOut(err) {
+		h.res.Review = append(h.res.Review, convert.Issue{Task: "modulepath", File: conf, Reason: linkOut + ", so the modulepath it may set isn't read, and Puppet's default is taken"})
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	for _, line := range strings.Split(string(b), "\n") {
@@ -242,8 +251,11 @@ func (h *hiera) modules() ([]string, error) {
 			h.res.Review = append(h.res.Review, convert.Issue{Task: "modulepath", File: conf, Reason: fmt.Sprintf("lists %s, which isn't a directory in the control repo, so its modules' Hiera data isn't read", dir)})
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(h.repo, dir))
+		entries, err := fs.ReadDir(h.root.FS(), path.Clean(filepath.ToSlash(dir)))
 		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if convert.LinkOut(err) {
+			h.res.Review = append(h.res.Review, convert.Issue{Task: "modulepath", File: conf, Reason: fmt.Sprintf("lists %s, which %s, so its modules' Hiera data isn't read", dir, linkOut)})
 			continue
 		} else if err != nil {
 			return nil, err
@@ -254,7 +266,7 @@ func (h *hiera) modules() ([]string, error) {
 			}
 			seen[e.Name()] = true
 			m := path.Join(filepath.ToSlash(dir), e.Name())
-			if _, err := os.Lstat(filepath.Join(h.repo, m, "hiera.yaml")); err == nil {
+			if _, err := h.root.Lstat(m + "/hiera.yaml"); err == nil {
 				out = append(out, m)
 			}
 		}
@@ -268,7 +280,10 @@ func (h *hiera) modules() ([]string, error) {
 func (h *hiera) layer(base, mod string) error {
 	conf := path.Join(base, "hiera.yaml")
 	b, err := h.read(conf)
-	if err != nil {
+	if convert.LinkOut(err) {
+		h.res.Review = append(h.res.Review, convert.Issue{Task: "hiera.yaml", File: conf, Reason: linkOut + ", so its layer isn't read"})
+		return nil
+	} else if err != nil {
 		return err
 	}
 	var doc yaml.Node
@@ -434,16 +449,17 @@ func (h *hiera) copyMatching(dir, rel string, isJSON bool, mod string) error {
 	}
 	re.WriteString("$")
 	match := regexp.MustCompile(re.String())
-	root := filepath.Join(h.repo, filepath.FromSlash(dir))
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+	err := fs.WalkDir(h.root.FS(), dir, func(r string, d fs.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			return err
+		case convert.LinkOut(err):
+			h.res.Review = append(h.res.Review, convert.Issue{Task: "data directory", File: r, Reason: linkOut + ", so its data isn't copied"})
+			return nil
+		case err != nil:
+			h.res.Review = append(h.res.Review, convert.Issue{Task: "data directory", File: r, Reason: fmt.Sprintf("can't be read (%s), so its data isn't copied", err)})
+			return nil
 		}
-		r, err := filepath.Rel(h.repo, p)
-		if err != nil {
-			return err
-		}
-		r = filepath.ToSlash(r)
 		if d.IsDir() || !match.MatchString(r) || h.copied[r] {
 			return nil
 		}
@@ -460,9 +476,13 @@ func (h *hiera) copyMatching(dir, rel string, isJSON bool, mod string) error {
 	return err
 }
 
+// linkOut is why a path in the repo isn't read when it, or a directory on
+// its way, is a link out of the repo, or an absolute link.
+const linkOut = "is a link out of the control repo, or an absolute link, and the converter follows no link out of it, nor any absolute one"
+
 // read reads a file in the repo.
 func (h *hiera) read(rel string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(h.repo, filepath.FromSlash(rel)))
+	return h.root.ReadFile(rel)
 }
 
 // entry is one top-level key of a data file.

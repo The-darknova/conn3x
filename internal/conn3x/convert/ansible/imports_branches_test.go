@@ -60,13 +60,14 @@ func TestImportsLeftForReview(t *testing.T) {
 		}
 	}
 
-	// The old include, an absolute path and an empty file read as an import does.
+	// The old include and an empty file read as an import does; an absolute
+	// path, outside the playbook's directory, isn't read.
 	res := convertDir(t, map[string]string{
 		"play.yml":  "- hosts: all\n  tasks:\n    - include: x.yml\n    - import_tasks: " + abs + "\n    - import_tasks: empty.yml\n",
 		"x.yml":     "- copy: { dest: /x, content: x }\n",
 		"empty.yml": "",
 	})
-	if res.Converted != 2 || len(res.Review) != 0 || !strings.Contains(string(res.HCL), `"/abs"`) || !strings.Contains(string(res.HCL), `"/x"`) {
+	if res.Converted != 1 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "outside the playbook's or role's directory") || strings.Contains(string(res.HCL), `"/abs"`) || !strings.Contains(string(res.HCL), `"/x"`) {
 		t.Errorf("converted %d, review %+v:\n%s", res.Converted, res.Review, res.HCL)
 	}
 }

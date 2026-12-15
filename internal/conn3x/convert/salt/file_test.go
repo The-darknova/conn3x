@@ -202,3 +202,32 @@ func TestMultilineOnly(t *testing.T) {
 		}
 	}
 }
+
+// A salt:// source with a backslash, which Windows reads as a separator,
+// can't climb out of the state tree there either: os.Root refuses it.
+func TestSourceBackslashParent(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "tree")
+	for p, s := range map[string]string{
+		filepath.Join(dir, "s.sls"):              "/etc/x:\n  file.managed:\n    - source: salt://..\\out\\secret.txt\n",
+		filepath.Join(base, "out", "secret.txt"): "hunter2-outside\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := Convert(dir, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, _ := json.Marshal(res)
+	for _, b := range res.Files {
+		all = append(all, b...)
+	}
+	if len(res.Review) != 1 || strings.Contains(string(all), "hunter2") {
+		t.Errorf("review %+v\n%s", res.Review, all)
+	}
+}

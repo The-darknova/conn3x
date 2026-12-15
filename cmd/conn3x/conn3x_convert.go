@@ -418,6 +418,9 @@ func runConvert(playbook, inventory, out string, hostModules bool, stdout, stder
 			fmt.Fprintf(stderr, "Error: %s\n", termsafe.Escape(err.Error()))
 			return 1
 		}
+		for _, w := range inv.Warnings {
+			fmt.Fprintf(stderr, "Warning: %s\n", termsafe.Escape(w))
+		}
 		for _, f := range inv.VaultFiles() {
 			fmt.Fprintf(stderr, "Warning: %s is encrypted with Ansible Vault, which the converter can't read, so its variables are left unset.\n", f)
 		}

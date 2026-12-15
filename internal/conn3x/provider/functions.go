@@ -129,6 +129,9 @@ func inventory(args []cty.Value) providers.CallFunctionResponse {
 	}
 	path, name := args[0].AsString(), args[1].AsString()
 	inv, err := ansible.ReadInventory(path)
+	if err == nil {
+		err = inv.LinksOutErr()
+	}
 	if err != nil {
 		return providers.CallFunctionResponse{Error: fmt.Errorf("inventory: %w", err)}
 	}

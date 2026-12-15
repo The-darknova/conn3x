@@ -3,7 +3,6 @@ package ansible
 import (
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -56,7 +55,7 @@ func (c *converter) roleFiles() []roleFile {
 				}
 				return nil
 			}
-			if b, err := os.ReadFile(p); err == nil {
+			if b, err := c.readFile(p); err == nil {
 				rel, _ := filepath.Rel(c.dir, p)
 				c.files = append(c.files, roleFile{filepath.ToSlash(rel), string(b)})
 			}

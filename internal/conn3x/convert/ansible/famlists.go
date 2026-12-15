@@ -6,7 +6,6 @@ package ansible
 import (
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -43,7 +42,7 @@ func (c *converter) familyLists(axis []osFamily) map[string]map[string][]string 
 	for _, f := range axis {
 		out[f.id()] = map[string][]string{}
 		for _, rel := range f.files {
-			src, err := os.ReadFile(c.path(rel))
+			src, err := c.readFile(c.path(rel))
 			var doc yaml.Node
 			if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 {
 				continue
@@ -170,7 +169,7 @@ func (c *converter) mentionedOutsideTasks(y string) bool {
 			if err != nil || e.IsDir() || found {
 				return nil
 			}
-			if src, err := os.ReadFile(p); err == nil && word.Match(src) {
+			if src, err := c.readFile(p); err == nil && word.Match(src) {
 				found = true
 			}
 			return nil

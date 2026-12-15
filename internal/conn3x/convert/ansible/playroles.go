@@ -414,9 +414,21 @@ func (c *converter) convertRole(name string, entry map[string]string, loopVar st
 	if !strings.Contains(name, "/") && !isRole(rel) && isRole(name) {
 		rel = name
 	}
+	outside := fmt.Sprintf("runs the role %s, which is outside the playbook's directory, or is a link out of it or an absolute link, and the converter follows no link out of the directory, nor any absolute one; copy the role in if it belongs there", name)
+	if !filepath.IsLocal(rel) {
+		return nil, outside
+	}
 	if !isRole(rel) {
 		return nil, fmt.Sprintf("runs the role %s, which isn't at %s beside the playbook; install it there, as with ansible-galaxy role install -p roles, and convert again", name, rel)
 	}
+	// Held open from here, so a link swapped in after this can't move it.
+	root, err := c.subRoot(c.path(rel))
+	if convert.LinkOut(err) {
+		return nil, outside
+	} else if err != nil {
+		return nil, fmt.Sprintf("runs the role %s, which can't be read: %s", name, err)
+	}
+	defer root.Close()
 	// Calls that name the same files, with or without .yml, share one
 	// directory.
 	key, suffix := rel, ""
@@ -447,7 +459,7 @@ func (c *converter) convertRole(name string, entry map[string]string, loopVar st
 	c.converting[rel] = true
 	defer delete(c.converting, rel)
 	// Dependencies read like entries of a play's roles list.
-	meta, metaFile := (&converter{dir: c.path(rel)}).main(hclwrite.NewEmptyFile().Body(), "meta")
+	meta, metaFile := (&converter{dir: c.path(rel), root: root, rootDir: c.path(rel)}).main(hclwrite.NewEmptyFile().Body(), "meta")
 	var deps []*roleCall
 	for _, d := range seq(mapping(meta)["dependencies"]) {
 		dep := c.playRole(d)
@@ -457,7 +469,7 @@ func (c *converter) convertRole(name string, entry map[string]string, loopVar st
 		dep.file = filepath.ToSlash(filepath.Join(rel, metaFile))
 		deps = append(deps, dep)
 	}
-	res, err := convertRoleDir(c.path(rel), true, entry, loopVar, c.hostModules)
+	res, err := convertRoleDir(c.path(rel), root, true, entry, loopVar, c.hostModules)
 	if err != nil {
 		return nil, fmt.Sprintf("runs the role %s, which can't be converted: %s", name, err)
 	}

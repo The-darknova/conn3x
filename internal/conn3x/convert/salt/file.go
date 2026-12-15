@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -291,12 +292,13 @@ func (t *tree) treeFile(src, verb string) (string, []byte, string) {
 	case rel == "" || path.IsAbs(rel) || path.Clean(rel) != rel || rel == ".." || strings.HasPrefix(rel, "../"):
 		return "", nil, fmt.Sprintf("%s %s, which isn't a plain path in the state tree", verb, src)
 	}
-	p := filepath.Join(t.dir, filepath.FromSlash(rel))
-	if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() {
-		return "", nil, fmt.Sprintf("%s %s, which isn't a file in the state tree", verb, src)
-	}
-	b, err := os.ReadFile(p)
+	b, err := readRegular(filepath.Join(t.dir, filepath.FromSlash(rel)), rel, t.dir, maxSLS)
+	var nr notRead
 	switch {
+	case errors.As(err, &nr):
+		return "", nil, fmt.Sprintf("%s %s, which %s", verb, src, nr.why)
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return "", nil, fmt.Sprintf("%s %s, which isn't a file in the state tree", verb, src)
 	case err != nil:
 		return "", nil, fmt.Sprintf("%s %s, which can't be read: %s", verb, src, err)
 	case !utf8.Valid(b):

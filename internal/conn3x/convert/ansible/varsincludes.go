@@ -5,7 +5,6 @@ package ansible
 
 import (
 	"fmt"
-	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -201,7 +200,7 @@ func (c *converter) unfollowedInclude(n *yaml.Node) unfollowedInclude {
 	if !ok {
 		return u
 	}
-	src, err := os.ReadFile(c.path(file))
+	src, err := c.readFile(c.path(file))
 	var doc yaml.Node
 	if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
 		return u
@@ -418,7 +417,7 @@ func (c *converter) loadFamilyFiles(axis []osFamily) (map[string]map[string]stri
 		vals[f.id()], whys[f.id()] = map[string]string{}, map[string]string{}
 		for _, rel := range f.files {
 			path := c.path(rel)
-			src, err := os.ReadFile(path)
+			src, err := c.readFile(path)
 			var doc yaml.Node
 			if err != nil || !exactlyNamed(path) || parse(src, &doc) != nil || len(doc.Content) == 0 {
 				return nil, nil, false
@@ -455,7 +454,7 @@ func (c *converter) globTemplates(n *yaml.Node) ([][]namePart, string) {
 		terms = []*yaml.Node{n}
 	}
 	var entries []string
-	if des, err := os.ReadDir(c.path("vars")); err == nil {
+	if des, err := c.readDir("vars"); err == nil {
 		for _, e := range des {
 			entries = append(entries, e.Name())
 		}

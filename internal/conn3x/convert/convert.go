@@ -17,6 +17,13 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 )
 
+// LinkOut reports whether err is os.Root refusing a path because it, or a
+// link on its way, leads out of the root, or is an absolute link, which
+// os.Root refuses wherever it points. os exports no error to match.
+func LinkOut(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "path escapes from parent")
+}
+
 // Issue is a task the converter left for a person to review.
 type Issue struct {
 	Task   string

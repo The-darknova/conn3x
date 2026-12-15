@@ -68,7 +68,12 @@ func ConvertWith(path string, opts Options) (Result, error) {
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.SequenceNode {
 		return Result{}, fmt.Errorf("%s: a playbook is a list of plays", path)
 	}
-	c := &converter{dir: filepath.Dir(path), file: filepath.Base(path), inv: opts.Inventory, roleCalls: opts.Roles, hostModules: opts.HostModules,
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return Result{}, err
+	}
+	defer root.Close()
+	c := &converter{dir: filepath.Dir(path), root: root, rootDir: filepath.Dir(path), file: filepath.Base(path), inv: opts.Inventory, roleCalls: opts.Roles, hostModules: opts.HostModules,
 		roles: map[string]*convertedRole{}, roleDirs: map[string]int{}, converting: map[string]bool{}, called: map[string]bool{}, modules: map[string]int{}, callWhy: map[*yaml.Node]string{},
 		facts: map[string]string{}, factsNames: map[string]int{}}
 	return c.run(doc.Content[0]), nil
@@ -76,6 +81,12 @@ func ConvertWith(path string, opts Options) (Result, error) {
 
 type converter struct {
 	dir, file string // file is the one being read, relative to dir
+	// root is the first playbook's directory, or the role's, at rootDir,
+	// held open so that every file read under it stays in it (readFile);
+	// linksOut are the files that didn't, relative to it.
+	root     *os.Root
+	rootDir  string
+	linksOut map[string]bool
 	// retypedVars are the play's variables that Ansible's YAML 1.1 reads
 	// as other text, such as an unquoted yes, with why.
 	retypedVars map[string]string
@@ -229,6 +240,7 @@ func (c *converter) run(plays *yaml.Node) Result {
 			body.AppendNewline()
 		}
 	}
+	c.reportLinksOut()
 	c.res.HCL = hclwrite.Format(f.Bytes())
 	// A dependency converted for a role that then couldn't be called has no
 	// module calling it, so neither it nor what it left for review is kept.
@@ -1129,7 +1141,7 @@ func (c *converter) roleDefault(name string) *roleDefault {
 
 // input is what a module reads a task's arguments through.
 func (c *converter) input(mod string, args map[string]*yaml.Node, vars map[string]string, items []string) *input {
-	in := &input{mod: mod, role: c.role, args: args, vars: vars, dir: c.dir, used: map[string]bool{}, loop: items != nil, runAs: c.runAs, retypedVars: c.retypedVars}
+	in := &input{mod: mod, role: c.role, args: args, vars: vars, dir: c.dir, read: c.readFile, used: map[string]bool{}, loop: items != nil, runAs: c.runAs, retypedVars: c.retypedVars}
 	if c.role == nil { // a role's circuit is written in its own directory
 		in.modDir = c.modDir
 	}
@@ -1229,12 +1241,11 @@ func (c *converter) filesChangeUser(p map[string]*yaml.Node, become bool) string
 		if strings.Contains(name, "{{") {
 			return "vars_files to a file named by a Jinja expression, which may set who tasks run as"
 		}
-		_ = filepath.WalkDir(c.path(name), func(path string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				files = append(files, path)
-			}
-			return nil
-		})
+		// varsFiles refuses such a file; walking it could list the disk.
+		if !filepath.IsLocal(name) {
+			continue
+		}
+		files = append(files, c.walkFiles(name)...)
 	}
 	sort.Strings(files)
 	for _, f := range files {
@@ -1243,7 +1254,7 @@ func (c *converter) filesChangeUser(p map[string]*yaml.Node, become bool) string
 			rel = f
 		}
 		rel = filepath.ToSlash(rel)
-		src, err := os.ReadFile(f)
+		src, err := c.readFile(f)
 		switch {
 		case err != nil:
 			return "who tasks run as, perhaps, in " + rel + ", which can't be read"
@@ -2924,8 +2935,8 @@ func (c *converter) expandPlays(body *hclwrite.Body, plays *yaml.Node, top strin
 			// first playbook's directory, as for a copy's src.
 			if _, err := os.Lstat(path); err == nil && !linksStayInside(top, rel) {
 				why = "imports " + target + ", which leads outside the playbook's directory through a link, which the converter doesn't follow"
-			} else if src, err := os.ReadFile(path); err != nil {
-				why = "imports " + target + ", which can't be read"
+			} else if src, err := c.readFile(path); err != nil {
+				why = "imports " + target + ", which can't be read" + linkOutWhy(err)
 			} else if err := parse(src, &doc); err != nil {
 				why = "imports " + target + ", which doesn't parse: " + err.Error()
 			} else if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.SequenceNode {
@@ -2970,10 +2981,10 @@ func (c *converter) varsFiles(n *yaml.Node) ([]*yaml.Node, string) {
 		if _, err := os.Lstat(c.path(e.Value)); err == nil && !linksStayInside(c.dir, e.Value) {
 			return nil, "to " + e.Value + ", which leads outside the playbook's directory through a link, which the converter doesn't follow"
 		}
-		src, err := os.ReadFile(c.path(e.Value))
+		src, err := c.readFile(c.path(e.Value))
 		switch {
 		case err != nil:
-			return nil, "to " + e.Value + ", which can't be read"
+			return nil, "to " + e.Value + ", which can't be read" + linkOutWhy(err)
 		case strings.HasPrefix(string(src), "$ANSIBLE_VAULT"):
 			return nil, "to " + e.Value + ", which is encrypted with Ansible Vault"
 		}

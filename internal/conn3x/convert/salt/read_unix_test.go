@@ -6,6 +6,8 @@
 package salt
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -278,5 +280,96 @@ func mkfifo(t *testing.T, p string) {
 	t.Helper()
 	if err := syscall.Mkfifo(p, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A salt:// source, copied by file.managed or rendered by a template, is
+// read as an SLS file is: a link to a file in the state tree is followed,
+// one that leads out of it, to the file or through a directory, is left
+// for review, and the file it leads to is never in the result.
+func TestSourceLinks(t *testing.T) {
+	const secret = "hunter2-outside"
+	for name, tc := range map[string]struct {
+		set    func(dir, out string) error
+		render bool
+		want   string
+	}{
+		"file in tree": {set: func(dir, _ string) error { return os.Symlink("real.txt", filepath.Join(dir, "web", "link.txt")) }},
+		"directory in tree": {set: func(dir, _ string) error {
+			return errors.Join(os.Remove(filepath.Join(dir, "web", "real.txt")), os.Rename(filepath.Join(dir, "web"), filepath.Join(dir, "shared")), os.Symlink("shared", filepath.Join(dir, "web")), os.Symlink("real.txt", filepath.Join(dir, "shared", "link.txt")), os.WriteFile(filepath.Join(dir, "shared", "real.txt"), []byte("inside\n"), 0o644))
+		}},
+		"file outside": {set: func(dir, out string) error {
+			return os.Symlink("../../"+filepath.Base(out)+"/secret.txt", filepath.Join(dir, "web", "link.txt"))
+		}, want: "is a link that leads outside the tree"},
+		"file outside, rendered": {set: func(dir, out string) error {
+			return os.Symlink(filepath.Join(out, "secret.txt"), filepath.Join(dir, "web", "link.txt"))
+		}, render: true, want: "is a link that leads outside the tree"},
+		"directory outside": {set: func(dir, out string) error {
+			return errors.Join(os.Rename(filepath.Join(out, "secret.txt"), filepath.Join(out, "link.txt")), os.RemoveAll(filepath.Join(dir, "web")), os.Symlink(out, filepath.Join(dir, "web")))
+		}, want: "is a link that leads outside the tree"},
+		"too large": {set: func(dir, _ string) error {
+			return errors.Join(os.Truncate(filepath.Join(dir, "web", "real.txt"), maxSLS+1), os.Symlink("real.txt", filepath.Join(dir, "web", "link.txt")))
+		}, want: "is larger than 10 MiB"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			dir, out := filepath.Join(base, "tree"), filepath.Join(base, "out")
+			sls := "/etc/x:\n  file.managed:\n    - source: salt://web/link.txt\n"
+			if tc.render {
+				sls += "    - template: jinja\n"
+			}
+			for p, s := range map[string]string{
+				filepath.Join(dir, "s.sls"):        sls,
+				filepath.Join(dir, "web/real.txt"): "inside\n",
+				filepath.Join(out, "secret.txt"):   secret + "\n",
+			} {
+				if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(s), 0o644)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tc.set(dir, out); err != nil {
+				t.Fatal(err)
+			}
+			res, err := Convert(dir, "s")
+			all := fmt.Sprint(string(res.HCL), res.Review, res.Notes)
+			for _, b := range res.Files {
+				all += string(b)
+			}
+			switch {
+			case err != nil:
+				t.Fatal(err)
+			case strings.Contains(all, secret):
+				t.Errorf("the file outside the tree is in the result:\n%s", all)
+			case tc.want == "" && (len(res.Review) != 0 || string(res.Files["files/web/link.txt"]) != "inside\n"):
+				t.Errorf("review %+v, want the link followed:\n%s", res.Review, all)
+			case tc.want != "" && (len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, tc.want)):
+				t.Errorf("review %+v, want %q", res.Review, tc.want)
+			}
+		})
+	}
+}
+
+// os.Root refuses an absolute link even when it points inside the tree,
+// so an SLS file or a salt:// source behind one says so, rather than
+// giving os.Root's own error.
+func TestAbsoluteLinkInTree(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"real.sls":     "/etc/x:\n  file.managed:\n    - source: salt://web/link.txt\n",
+		"web/real.txt": "inside\n",
+	})
+	for link, target := range map[string]string{"s.sls": "real.sls", "web/link.txt": "web/real.txt"} {
+		if err := os.Symlink(filepath.Join(dir, target), filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := Convert(dir, "s")
+	got := fmt.Sprint(err, res.Review)
+	if !strings.Contains(got, "s.sls is an absolute link") || strings.Contains(got, "path escapes") {
+		t.Errorf("%s", got)
+	}
+	res, err = Convert(dir, "real")
+	got = fmt.Sprint(err, res.Review)
+	if !strings.Contains(got, "salt://web/link.txt, which is an absolute link") || strings.Contains(got, "path escapes") {
+		t.Errorf("%s", got)
 	}
 }

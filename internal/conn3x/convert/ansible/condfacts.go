@@ -124,7 +124,7 @@ func (c *converter) conditionalFacts(flat []taskAt, vars map[string]string) {
 	for x := range names {
 		key := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(x) + `\s*:`)
 		for _, f := range c.mentioningFiles(x, files) {
-			if src, err := os.ReadFile(c.path(f)); err == nil && strings.HasPrefix(f, "vars/") && key.Match(src) {
+			if src, err := c.readFile(c.path(f)); err == nil && strings.HasPrefix(f, "vars/") && key.Match(src) {
 				alsoVars[x] = true
 			}
 			if readFiles[x] == nil {
@@ -358,9 +358,9 @@ func (r *role) builtFrom(x string) bool {
 // those the converter doesn't follow.
 func (c *converter) rawRegistered() map[string]bool {
 	out := map[string]bool{}
-	files, _ := filepath.Glob(c.path("tasks/*"))
+	files := c.glob("tasks", "*")
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := c.readFile(f)
 		var doc yaml.Node
 		if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 {
 			continue
@@ -399,7 +399,7 @@ func (c *converter) mentioningFiles(x string, followed map[string]bool) []string
 			if dir == "tasks" && followed[rel] {
 				return nil
 			}
-			if src, err := os.ReadFile(p); err == nil && word.Match(src) {
+			if src, err := c.readFile(p); err == nil && word.Match(src) {
 				out = append(out, rel)
 			}
 			return nil

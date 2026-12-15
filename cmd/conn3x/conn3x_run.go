@@ -371,11 +371,14 @@ func runRun(ctx context.Context, o runOptions, stdout, stderr io.Writer) int {
 			inv, err = ansible.ReadInventoryRunningScripts(o.inventory, secrets, stderr)
 		}
 	}
+	if err == nil {
+		err = inv.LinksOutErr()
+	}
 	if err != nil {
 		return fail("%s", err)
 	}
 	for _, warning := range inv.Warnings {
-		fmt.Fprintf(stderr, "Warning: %s\n", warning)
+		fmt.Fprintf(stderr, "Warning: %s\n", termsafe.Escape(warning))
 	}
 	// As inline !vault values are, a vars file encrypted whole is left
 	// unset, so a listing, or a run that doesn't need it, still works (#1641).

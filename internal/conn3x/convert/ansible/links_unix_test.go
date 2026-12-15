@@ -1,0 +1,122 @@
+// Copyright (c) The Conn3x Authors
+// SPDX-License-Identifier: MPL-2.0
+
+//go:build unix
+
+package ansible
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A role or playbook from someone else can't read a file outside its own
+// directory into the circuit through a link, to the file or to a
+// directory on its way, by any route the converter reads files by; a link
+// that stays inside is followed.
+func TestLinksOutOfTree(t *testing.T) {
+	const secret = "hunter2-outside"
+	outside := map[string]string{
+		"vars.yml":                      "web_pkg: " + secret + "\n",
+		"tasks.yml":                     "- copy: { dest: /" + secret + ", content: x }\n- set_fact: { f: " + secret + " }\n",
+		"dir/main.yml":                  "web_pkg: " + secret + "\n",
+		"dir/" + secret + ".yml":        "a: b\n",
+		"role/tasks/main.yml":           "- copy: { dest: /" + secret + ", content: x }\n",
+		"role/defaults/main.yml":        "web_pkg: " + secret + "\n",
+		"role/files/" + secret:          secret,
+		"role/templates/a.conf.j2":      secret,
+		"role/vars/Debian.yml":          "web_pkg: " + secret + "\n",
+		"role/handlers/main.yml":        "",
+		"role/meta/main.yml":            "",
+		"role/tasks/" + secret + ".yml": "- debug: { msg: x }\n",
+	}
+	const pkg = "- package: { name: \"{{ web_pkg }}\" }\n"
+	for name, tc := range map[string]struct {
+		role  map[string]string // a role, else a playbook with Options.Roles
+		links map[string]string // link in the tree: its target, relative, or under out/ outside
+		want  string            // in the result; empty when refused
+	}{
+		"role vars/main.yml": {
+			role:  map[string]string{"tasks/main.yml": pkg},
+			links: map[string]string{"vars/main.yml": "out/vars.yml"},
+		},
+		"role defaults directory": {
+			role:  map[string]string{"tasks/main.yml": pkg},
+			links: map[string]string{"defaults": "out/dir"},
+		},
+		"role tasks/main.yml": {
+			role:  map[string]string{"defaults/main.yml": ""},
+			links: map[string]string{"tasks/main.yml": "out/tasks.yml"},
+		},
+		"import_tasks": {
+			role:  map[string]string{"tasks/main.yml": "- import_tasks: x.yml\n"},
+			links: map[string]string{"tasks/x.yml": "out/tasks.yml"},
+		},
+		"another tasks file, read for set_fact": {
+			role:  map[string]string{"tasks/main.yml": "- copy: { dest: /a, content: \"{{ f }}\" }\n"},
+			links: map[string]string{"tasks/other.yml": "out/tasks.yml"},
+		},
+		"include_vars by family": {
+			role:  map[string]string{"tasks/main.yml": "- include_vars: \"{{ ansible_os_family }}.yml\"\n" + pkg, "vars/RedHat.yml": "web_pkg: httpd\n"},
+			links: map[string]string{"vars/Debian.yml": "out/vars.yml"},
+		},
+		"playbook import_tasks": {
+			role:  nil,
+			links: map[string]string{"x.yml": "out/tasks.yml"},
+		},
+		"playbook role directory": {
+			role:  nil,
+			links: map[string]string{"roles/web": "out/role"},
+		},
+		"role defaults linked inside": {
+			role:  map[string]string{"tasks/main.yml": pkg, "shared/main.yml": "web_pkg: inside-value\n"},
+			links: map[string]string{"defaults": "shared"},
+			want:  "inside-value",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := tc.role
+			if files == nil {
+				files = map[string]string{"play.yml": "- hosts: all\n  roles: [web]\n  tasks:\n    - import_tasks: x.yml\n", "roles/web/tasks/main.yml": "- debug: { msg: x }\n"}
+			}
+			dir := writeRole(t, files)
+			out := writeRole(t, outside)
+			for link, target := range tc.links {
+				// os.Root follows only a relative link, as Chef's converter does.
+				if rest, ok := strings.CutPrefix(target, "out/"); ok {
+					target = filepath.Join(out, rest)
+				}
+				p := filepath.Join(dir, link)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(p); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var res Result
+			var err error
+			if tc.role != nil {
+				res, err = ConvertRole(dir)
+			} else {
+				res, err = ConvertWith(filepath.Join(dir, "play.yml"), Options{Roles: true})
+			}
+			all := fmt.Sprint(err, string(res.HCL), res.Review, res.Notes)
+			for p, b := range res.Files {
+				all += p + string(b)
+			}
+			switch {
+			case strings.Contains(all, secret):
+				t.Errorf("a file outside the tree is in the result:\n%s", all)
+			case tc.want != "" && !strings.Contains(all, tc.want):
+				t.Errorf("%q isn't in the result, want the link followed:\n%s", tc.want, all)
+			}
+		})
+	}
+}

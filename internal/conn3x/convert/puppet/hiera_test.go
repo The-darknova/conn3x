@@ -5,6 +5,7 @@ package puppet
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -414,5 +415,72 @@ func TestHieraCommentKeepsYAML(t *testing.T) {
 	dir := writeFiles(t, res.Files)
 	if _, err := hostdata.Load(dir, nil); err != nil || !strings.Contains(string(res.Files["hierarchy.yaml"]), "# TODO(convert): data/common.yaml line 1, key a hierarchy: [evil] : has a value") {
 		t.Errorf("%v\n%s", err, res.Files["hierarchy.yaml"])
+	}
+}
+
+// The control repo is read through os.Root: a hiera.yaml, an
+// environment.conf, a directory on the modulepath or a directory on the way
+// to a datadir that's a link leading out of the repo, or an absolute link,
+// is never read, and stays for review rather than stopping the conversion;
+// a datadir linked inside it, relatively, is read.
+func TestHieraLinksOutOfRepo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need privileges on Windows")
+	}
+	const secret = "hunter2-outside"
+	for name, tc := range map[string]struct {
+		set  func(dir, out string) error
+		want string
+	}{
+		"hiera.yaml": {func(dir, out string) error {
+			return errors.Join(os.Remove(filepath.Join(dir, "hiera.yaml")), os.Symlink(filepath.Join(out, "hiera.yaml"), filepath.Join(dir, "hiera.yaml")))
+		}, "is a link out of the control repo"},
+		"hiera.yaml, an absolute link inside the repo": {func(dir, _ string) error {
+			return errors.Join(os.Rename(filepath.Join(dir, "hiera.yaml"), filepath.Join(dir, "real.yaml")), os.Symlink(filepath.Join(dir, "real.yaml"), filepath.Join(dir, "hiera.yaml")))
+		}, "is a link out of the control repo, or an absolute link"},
+		"environment.conf": {func(dir, out string) error {
+			return errors.Join(os.WriteFile(filepath.Join(out, "environment.conf"), []byte("modulepath = "+secret+"\n"), 0o644), os.Symlink(filepath.Join(out, "environment.conf"), filepath.Join(dir, "environment.conf")))
+		}, "is a link out of the control repo"},
+		"modulepath directory": {func(dir, out string) error {
+			return os.Symlink(filepath.Join(out, "modules"), filepath.Join(dir, "modules"))
+		}, "lists modules, which is a link out of the control repo"},
+		"directory on the way to the datadir": {func(dir, out string) error {
+			return errors.Join(os.WriteFile(filepath.Join(dir, "hiera.yaml"), []byte("version: 5\ndefaults:\n  datadir: x/data\n"), 0o644), os.Symlink(out, filepath.Join(dir, "x")))
+		}, "is a link out of the control repo"},
+		"datadir in the repo": {func(dir, _ string) error {
+			return errors.Join(os.Rename(filepath.Join(dir, "data"), filepath.Join(dir, "shared")), os.Symlink("shared", filepath.Join(dir, "data")))
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, out := t.TempDir(), t.TempDir()
+			for p, s := range map[string]string{
+				filepath.Join(dir, "hiera.yaml"):                          "version: 5\n",
+				filepath.Join(dir, "data", "common.yaml"):                 "a: inside\n",
+				filepath.Join(out, "hiera.yaml"):                          "version: 5\nhierarchy:\n  - name: " + secret + "\n    path: common.yaml\n",
+				filepath.Join(out, "data", "common.yaml"):                 "a: " + secret + "\n",
+				filepath.Join(out, "modules", "m", "hiera.yaml"):          "version: 5\n",
+				filepath.Join(out, "modules", "m", "data", "common.yaml"): "m::a: " + secret + "\n",
+			} {
+				if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(s), 0o644)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tc.set(dir, out); err != nil {
+				t.Fatal(err)
+			}
+			res, err := ConvertHiera(dir)
+			all := fmt.Sprint(err, string(res.HCL), res.Review, res.Notes)
+			for _, b := range res.Files {
+				all += string(b)
+			}
+			switch {
+			case strings.Contains(all, secret):
+				t.Errorf("a file outside the repo is in the result:\n%s", all)
+			case tc.want == "" && (err != nil || !strings.Contains(string(res.Files["data/common.yaml"]), "inside")):
+				t.Errorf("%v, files %v, want the link followed", err, res.Files)
+			case tc.want != "" && (err != nil || !strings.Contains(reasons(res.Review), tc.want)):
+				t.Errorf("%s, want %q", all, tc.want)
+			}
+		})
 	}
 }

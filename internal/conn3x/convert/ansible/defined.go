@@ -6,7 +6,6 @@ package ansible
 import (
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -71,7 +70,7 @@ func (c *converter) scanDefined(defaults, vars *yaml.Node) {
 	for _, kv := range pairs(vars) {
 		r.varsKeys[kv[0].Value] = true
 	}
-	if meta, err := os.ReadFile(c.path("meta/main.yml")); err == nil {
+	if meta, err := c.readFile(c.path("meta/main.yml")); err == nil {
 		var doc yaml.Node
 		if parse(meta, &doc) == nil && len(doc.Content) > 0 && len(seq(mapping(doc.Content[0])["dependencies"])) > 0 {
 			r.unknownVars = "the role has dependencies in meta/main.yml, whose defaults and vars Ansible reads too"
@@ -82,7 +81,7 @@ func (c *converter) scanDefined(defaults, vars *yaml.Node) {
 			if err != nil || e.IsDir() {
 				return nil
 			}
-			src, err := os.ReadFile(p)
+			src, err := c.readFile(p)
 			var doc yaml.Node
 			if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 {
 				return nil

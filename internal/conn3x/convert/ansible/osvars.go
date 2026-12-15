@@ -6,7 +6,6 @@ package ansible
 import (
 	"fmt"
 	"maps"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -173,7 +172,7 @@ func (c *converter) templateNames(names []string, args map[string]*yaml.Node, va
 		if strings.Contains(src, "{") || !filepath.IsLocal(src) {
 			return names
 		}
-		b, err := os.ReadFile(filepath.Join(c.dir, "templates", src))
+		b, err := c.readFile(filepath.Join(c.dir, "templates", src))
 		if err != nil {
 			return names // the template step says why
 		}

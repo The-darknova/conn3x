@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -53,7 +52,7 @@ var dictAttrs = map[string]bool{"clear": true, "copy": true, "fromkeys": true, "
 // _post_render_mutation). It returns the new file's path in the circuit
 // and the vars the template step passes it, by name.
 func (in *input) template(p string) (source string, vars map[string]string, why string) {
-	b, err := os.ReadFile(filepath.Join(in.dir, p))
+	b, err := in.readFile(p)
 	if err != nil {
 		return "", nil, "can't be read: " + err.Error()
 	}
@@ -249,7 +248,7 @@ func (t *tmplParse) print(expr string, start int) (tmplNode, string) {
 		}
 		return tmplNode{Print: out, Info: unknown}, why
 	}
-	if name == "ansible_managed" && field == "" && !has(t.in.vars, name) && !namesManaged(t.in.dir) {
+	if name == "ansible_managed" && field == "" && !has(t.in.vars, name) && !namesManaged(t.in) {
 		// The template action sets it, when nothing else has, from
 		// ansible.cfg's ansible_managed (plugins/action/template.py:125),
 		// "Ansible managed" by default (config/base.yml:940-942 in
@@ -334,7 +333,8 @@ func (t *tmplParse) print(expr string, start int) (tmplNode, string) {
 // namesManaged reports whether a file of the role outside templates/
 // names ansible_managed, where a default, a vars file or a set_fact could
 // set it in place of the template action's.
-func namesManaged(dir string) bool {
+func namesManaged(in *input) bool {
+	dir := in.dir
 	found := false
 	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
 		switch {
@@ -345,7 +345,12 @@ func namesManaged(dir string) bool {
 		case e.IsDir():
 			return nil
 		}
-		b, err := os.ReadFile(p)
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			found = true
+			return filepath.SkipAll
+		}
+		b, err := in.readFile(rel)
 		found = err != nil || strings.Contains(string(b), "ansible_managed")
 		return nil
 	})

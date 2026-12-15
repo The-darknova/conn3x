@@ -6,6 +6,7 @@ package ansible
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -89,6 +90,7 @@ type input struct {
 	args     map[string]*yaml.Node
 	vars     map[string]string
 	dir      string
+	read     func(p string) ([]byte, error) // the converter's readFile
 	used     map[string]bool
 	problem  string
 	loop     bool   // the task loops, so {{ item }} means the current item
@@ -882,6 +884,147 @@ func linksStayInside(dir, p string) bool {
 	}
 	rel, err := filepath.Rel(root, real)
 	return err == nil && filepath.IsLocal(rel)
+}
+
+// errLinkOut is why a file isn't read when it's outside the directory
+// read from, or it or a directory on its way is a link out of it, or an
+// absolute link, which os.Root refuses wherever it points.
+var errLinkOut = errors.New("it's outside the playbook's or role's directory, or a link out of it, or an absolute link, and the converter follows no link out of the directory, nor any absolute one")
+
+// linkOutWhy is ": " and errLinkOut's text when err is errLinkOut, for a
+// reason that otherwise leaves the error out.
+func linkOutWhy(err error) string {
+	if errors.Is(err, errLinkOut) {
+		return ": " + err.Error()
+	}
+	return ""
+}
+
+// readFile reads p, a path under c.dir as c.path or a walk of it gives,
+// through c.root, the playbook's or role's directory held open, so that no
+// link, to the file or to a directory on its way, leads to a file outside
+// it: a playbook or role from someone else could otherwise read any file
+// on this machine into the circuit. A file not read for that is listed for
+// review, as a read that treats a file it can't read as absent wouldn't
+// say why.
+func (c *converter) readFile(p string) ([]byte, error) {
+	root, dir := c.root, c.rootDir
+	if root == nil {
+		var err error
+		if root, err = os.OpenRoot(c.dir); err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		dir = c.dir
+	}
+	rel, err := filepath.Rel(dir, p)
+	if err != nil {
+		return nil, err
+	}
+	b, err := root.ReadFile(rel)
+	if convert.LinkOut(err) {
+		if c.linksOut == nil {
+			c.linksOut = map[string]bool{}
+		}
+		c.linksOut[filepath.ToSlash(rel)] = true
+		return nil, errLinkOut
+	}
+	return b, err
+}
+
+// readDir lists rel, a directory under the playbook's or role's, through
+// c.root, as readFile reads.
+func (c *converter) readDir(rel string) ([]fs.DirEntry, error) {
+	root := c.root
+	if root == nil {
+		var err error
+		if root, err = os.OpenRoot(c.dir); err != nil {
+			return nil, err
+		}
+		defer root.Close()
+	} else if r, err := filepath.Rel(c.rootDir, c.path(rel)); err == nil {
+		rel = r
+	}
+	return fs.ReadDir(root.FS(), filepath.ToSlash(rel))
+}
+
+// glob lists the entries of dir, a directory under the playbook's or
+// role's, whose names match pattern, as filepath.Glob would, but through
+// c.root, so a linked dir can't list a directory outside it.
+func (c *converter) glob(dir, pattern string) []string {
+	entries, _ := c.readDir(dir)
+	var out []string
+	for _, e := range entries {
+		if ok, _ := filepath.Match(pattern, e.Name()); ok {
+			out = append(out, c.path(filepath.Join(dir, e.Name())))
+		}
+	}
+	return out
+}
+
+// walkFiles lists the files at or under rel, a path under the playbook's
+// or role's directory, as c.path gives them, through c.root: a link on the
+// way out of it is noted as readFile notes one, and not walked.
+func (c *converter) walkFiles(rel string) []string {
+	root, dir := c.root, c.rootDir
+	if root == nil {
+		var err error
+		if root, err = os.OpenRoot(c.dir); err != nil {
+			return nil
+		}
+		defer root.Close()
+		dir = c.dir
+	}
+	r, err := filepath.Rel(dir, c.path(rel))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	_ = fs.WalkDir(root.FS(), filepath.ToSlash(r), func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case convert.LinkOut(err):
+			if c.linksOut == nil {
+				c.linksOut = map[string]bool{}
+			}
+			c.linksOut[p] = true
+		case err == nil && !d.IsDir():
+			out = append(out, filepath.Join(dir, filepath.FromSlash(p)))
+		}
+		return nil
+	})
+	return out
+}
+
+// subRoot opens p, a directory under c.root, as a root of its own, so a
+// link swapped in after it's checked can't lead it outside.
+func (c *converter) subRoot(p string) (*os.Root, error) {
+	if c.root == nil {
+		return os.OpenRoot(p)
+	}
+	rel, err := filepath.Rel(c.rootDir, p)
+	if err != nil {
+		return nil, err
+	}
+	return c.root.OpenRoot(rel)
+}
+
+// reportLinksOut lists for review each file readFile refused as a link out
+// that no other issue names already.
+func (c *converter) reportLinksOut() {
+	for _, p := range slices.Sorted(maps.Keys(c.linksOut)) {
+		if !slices.ContainsFunc(c.res.Review, func(i Issue) bool { return i.File == p || strings.Contains(i.Reason, p) }) {
+			c.res.Review = append(c.res.Review, Issue{Task: "file", File: p, Reason: "isn't read: " + errLinkOut.Error()})
+		}
+	}
+}
+
+// readFile reads the file at p in the playbook's or role's directory, as
+// the converter's readFile does.
+func (in *input) readFile(p string) ([]byte, error) {
+	if in.read == nil {
+		return (&converter{dir: in.dir}).readFile(filepath.Join(in.dir, p))
+	}
+	return in.read(filepath.Join(in.dir, p))
 }
 
 func one(module string, attrs []attr, notes ...string) ([]step, string) {
@@ -4326,7 +4469,7 @@ func scriptModule(in *input) ([]step, string) {
 	if p == "" {
 		return nil, in.problem
 	}
-	b, err := os.ReadFile(filepath.Join(in.dir, p))
+	b, err := in.readFile(p)
 	if err != nil {
 		return nil, fmt.Sprintf("can't read %s: %s", p, err)
 	}
@@ -4593,7 +4736,7 @@ func (in *input) repoKey(from, base string) (key, file, reason string) {
 	if file == "" {
 		return "", "", fmt.Sprintf("needs the signing key itself, which Conn3x stores on the host; save %s as files/%s beside the playbook and convert again", from, base)
 	}
-	data, err := os.ReadFile(filepath.Join(in.dir, file))
+	data, err := in.readFile(file)
 	if err != nil {
 		return "", "", fmt.Sprintf("can't read the signing key %s: %v", file, err)
 	}

@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,6 +26,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 
+	"github.com/opentofu/opentofu/internal/conn3x/convert"
 	"github.com/opentofu/opentofu/internal/didyoumean"
 )
 
@@ -32,6 +35,10 @@ import (
 type Inventory struct {
 	// Warnings lists ignored YAML group keys with their source paths.
 	Warnings []string
+
+	// linksOut are the group_vars and host_vars paths, the links' own,
+	// not read for leading out of the inventory's directory (readVarsDir).
+	linksOut []string
 
 	hostVars map[string]map[string]string
 	groups   map[string]*groupDef
@@ -90,7 +97,9 @@ func ReadInventoryWithVaultSecrets(path string, secrets []VaultSecret) (*Invento
 // Ansible inventory script (#1970), writing a line to notify before each. It's for paths someone named on the
 // command line, which they trust as they'd trust ansible -i with them; the
 // provider's inventory function reads paths from configuration, which can
-// come from someone else's module, so it doesn't run scripts.
+// come from someone else's module, so it doesn't run scripts. The trust
+// covers the path named, not a link in group_vars or host_vars beside it:
+// those are read only inside the inventory's directory (readVarsDir).
 func ReadInventoryRunningScripts(path string, secrets []VaultSecret, notify io.Writer) (*Inventory, error) {
 	return readInventory(path, secrets, true, notify)
 }
@@ -117,10 +126,18 @@ func readInventory(path string, secrets []VaultSecret, runScripts bool, notify i
 			return nil, fmt.Errorf("%s: group %q is a child of itself", path, name)
 		}
 	}
-	if inv.dirGroupVars, err = inv.readVarsDir(filepath.Join(dir, "group_vars")); err != nil {
+	// The vars beside it are read through os.Root: a repository from
+	// someone else could link group_vars/all.yml to any file on this
+	// machine, whose values would land in the circuit.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
 		return nil, err
 	}
-	if inv.dirHostVars, err = inv.readVarsDir(filepath.Join(dir, "host_vars")); err != nil {
+	defer root.Close()
+	if inv.dirGroupVars, err = inv.readVarsDir(root, dir, "group_vars"); err != nil {
+		return nil, err
+	}
+	if inv.dirHostVars, err = inv.readVarsDir(root, dir, "host_vars"); err != nil {
 		return nil, err
 	}
 	return inv, nil
@@ -298,22 +315,39 @@ func startsYAMLMapping(src []byte) bool {
 // neither is a value encrypted with Ansible Vault. A whole encrypted file
 // is passed over too, as such a value is, and noted for VaultFiles: the
 // usual layout keeps one beside the plain vars, and it shouldn't stop a
-// listing, or a run that doesn't need its values (#1641).
-func (inv *Inventory) readVarsDir(dir string) (map[string]map[string]string, error) {
-	entries, err := os.ReadDir(dir)
+// listing, or a run that doesn't need its values (#1641). name is the
+// directory in root, the inventory's directory, at top; a file or directory
+// in it that's a link out of root, or an absolute link, isn't read, and
+// is named in Warnings.
+func (inv *Inventory) readVarsDir(root *os.Root, top, name string) (map[string]map[string]string, error) {
+	linkOut := func(rel string) {
+		p := filepath.Join(top, filepath.FromSlash(rel))
+		inv.linksOut = append(inv.linksOut, p)
+		inv.Warnings = append(inv.Warnings, fmt.Sprintf("%s is a link out of the inventory's directory, or an absolute link, and the converter follows no link out of it, nor any absolute one, so its variables are left unset", p))
+	}
+	entries, err := fs.ReadDir(root.FS(), name)
 	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if convert.LinkOut(err) {
+		linkOut(name)
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]map[string]string{}
-	add := func(name, path string) error {
-		ext := filepath.Ext(path)
+	add := func(name, rel string) error {
+		ext := path.Ext(rel)
 		if ext != "" && ext != ".yml" && ext != ".yaml" && ext != ".json" {
 			return nil
 		}
-		src, err := os.ReadFile(path)
+		path := filepath.Join(top, filepath.FromSlash(rel))
+		src, err := root.ReadFile(rel)
+		if convert.LinkOut(err) {
+			linkOut(rel)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -344,15 +378,15 @@ func (inv *Inventory) readVarsDir(dir string) (map[string]map[string]string, err
 		return nil
 	}
 	for _, e := range entries {
-		path := filepath.Join(dir, e.Name())
+		rel := name + "/" + e.Name()
 		if !e.IsDir() {
-			if err := add(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())), path); err != nil {
+			if err := add(strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())), rel); err != nil {
 				return nil, err
 			}
 			continue
 		}
 		var files []string
-		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
+		_ = fs.WalkDir(root.FS(), rel, func(p string, d os.DirEntry, err error) error {
 			if err == nil && !d.IsDir() {
 				files = append(files, p)
 			}
@@ -366,6 +400,18 @@ func (inv *Inventory) readVarsDir(dir string) (map[string]map[string]string, err
 		}
 	}
 	return out, nil
+}
+
+// LinksOutErr is an error naming each group_vars or host_vars file or
+// directory left unread for being a link out of the inventory's
+// directory, or an absolute link, or nil when there's none. A run or a
+// plan stops on it: the variables left unset could be the login user or
+// port, where a conversion only lists them for review.
+func (inv *Inventory) LinksOutErr() error {
+	if len(inv.linksOut) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s: a link out of the inventory's directory, or an absolute link, which Conn3x doesn't follow, so its variables would be left unset; make it a relative link inside the inventory's directory, or copy the file in", strings.Join(inv.linksOut, ", "))
 }
 
 // isVault reports whether src is an Ansible Vault envelope.

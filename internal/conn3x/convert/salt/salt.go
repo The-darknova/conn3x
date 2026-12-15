@@ -182,9 +182,12 @@ func find(dir, sls string) (string, []byte, error) {
 // on its way, is followed as Salt's fileserver_followsymlinks default
 // does, but only to a file inside root, as one outside could be anything
 // on the machine; a file named on the command line (root "") is followed
-// wherever it leads, as the person named it.
+// wherever it leads, as the person named it. A file in a tree is read
+// through os.Root, so a link swapped in after the check still can't lead
+// out of it.
 func readRegular(path, rel, root string, max int) ([]byte, error) {
 	what := "isn't a regular file, such as a FIFO, which the converter doesn't read"
+	stat, open := os.Stat, os.Open
 	if root != "" {
 		real, err := filepath.EvalSymlinks(path)
 		if err != nil {
@@ -198,14 +201,26 @@ func readRegular(path, rel, root string, max int) ([]byte, error) {
 		if err != nil || !filepath.IsLocal(in) {
 			return nil, notRead{rel, "is a link that leads outside the tree, which the converter doesn't follow"}
 		}
-		if as, _ := filepath.Rel(root, path); in != as {
+		as, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil, err
+		}
+		if in != as {
 			what = "is a link to something other than a regular file, such as a FIFO, which the converter doesn't read"
 		}
-		path = real
+		r, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		path, stat, open = as, r.Stat, r.Open
 	}
 	tooBig := notRead{rel, fmt.Sprintf("is larger than %d MiB, which the converter doesn't read", max>>20)}
-	st, err := os.Stat(path)
+	st, err := stat(path)
 	switch {
+	case convert.LinkOut(err):
+		// Only an absolute link gets here: the check above refused the rest.
+		return nil, notRead{rel, "is an absolute link, and the converter follows no absolute link, even one inside the tree; make it relative"}
 	case err != nil:
 		return nil, err
 	case !st.Mode().IsRegular():
@@ -213,7 +228,7 @@ func readRegular(path, rel, root string, max int) ([]byte, error) {
 	case st.Size() > int64(max):
 		return nil, tooBig
 	}
-	f, err := os.Open(path)
+	f, err := open(path)
 	if err != nil {
 		return nil, err
 	}

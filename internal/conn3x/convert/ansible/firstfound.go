@@ -204,11 +204,12 @@ func (c *converter) firstFile(templates [][]namePart, fam, d, v string) (string,
 // the key its values are looked up by.
 func (c *converter) versionBlocks(incs []varsInclude) string {
 	var files []string
-	if entries, err := os.ReadDir(c.path("vars")); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				files = append(files, hclString(e.Name()))
-			}
+	// Through c.root, so that a linked vars/ can't list a directory
+	// outside the role.
+	entries, _ := c.readDir("vars")
+	for _, e := range entries {
+		if !e.IsDir() {
+			files = append(files, hclString(e.Name()))
 		}
 	}
 	var picks []string

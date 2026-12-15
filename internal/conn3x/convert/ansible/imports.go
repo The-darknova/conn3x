@@ -360,8 +360,11 @@ func (c *converter) importFile(n *yaml.Node, args map[string]*yaml.Node, file st
 	var found []string
 	for _, d := range dirs {
 		p := filepath.Clean(filepath.Join(d, name))
-		if filepath.IsAbs(name) {
-			p = name
+		// Before anything looks at it: a playbook or role from someone else
+		// could otherwise read any file on this machine into a step, or
+		// learn whether one exists.
+		if filepath.IsAbs(name) || !filepath.IsLocal(p) {
+			return "", nil, fmt.Sprintf("imports %s, outside the playbook's or role's directory, which the converter doesn't read; copy the file in if it belongs there", name)
 		}
 		if exactlyNamed(c.path(p)) && !slices.Contains(found, p) {
 			found = append(found, p)
@@ -380,7 +383,7 @@ func (c *converter) importFile(n *yaml.Node, args map[string]*yaml.Node, file st
 	if c.imports++; c.imports > maxImports {
 		return "", nil, fmt.Sprintf("is past the %d files one conversion imports; more than that is taken for imports that multiply", maxImports)
 	}
-	src, err := os.ReadFile(c.path(found[0]))
+	src, err := c.readFile(c.path(found[0]))
 	if err != nil {
 		return "", nil, fmt.Sprintf("imports %s, which can't be read: %s", found[0], err)
 	}

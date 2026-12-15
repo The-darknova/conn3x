@@ -423,7 +423,12 @@ func ConvertRole(dir string) (Result, error) { return ConvertRoleWith(dir, Optio
 
 // ConvertRoleWith is ConvertRole with options; only HostModules applies.
 func ConvertRoleWith(dir string, opts Options) (Result, error) {
-	return convertRoleDir(dir, false, nil, "", opts.HostModules)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Result{}, err
+	}
+	defer root.Close()
+	return convertRoleDir(dir, root, false, nil, "", opts.HostModules)
 }
 
 // convertRoleDir is ConvertRole. depsCalled says the caller calls the role's
@@ -431,7 +436,7 @@ func ConvertRoleWith(dir string, opts Options) (Result, error) {
 // the files to start from instead of main, as include_role's tasks_from does.
 // loopVar is the variable a looped call sets for each item, which the
 // circuit then requires. hostModules is Options.HostModules.
-func convertRoleDir(dir string, depsCalled bool, entry map[string]string, loopVar string, hostModules bool) (Result, error) {
+func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string]string, loopVar string, hostModules bool) (Result, error) {
 	if st, err := os.Stat(filepath.Join(dir, "tasks")); err != nil || !st.IsDir() {
 		return Result{}, fmt.Errorf("%s has no tasks/ directory, so it isn't a role; point -role at the role's own directory", dir)
 	}
@@ -443,7 +448,7 @@ func convertRoleDir(dir string, depsCalled bool, entry map[string]string, loopVa
 	// A Galaxy role installs as namespace.name.
 	name := convert.Slug(base[strings.LastIndex(base, ".")+1:])
 	r := &role{defaults: map[string]*roleDefault{}, files: map[string][]byte{}, commaFree: map[string]bool{}, shadowed: map[string]bool{}, shadowDefault: map[string]string{}, defaultWhy: map[string]string{}, computed: map[string]string{}, computedRefs: map[string][]string{}, lists: map[string][]string{}, listUsed: map[string]bool{}, listLoop: map[string]bool{}, maps: map[string][]map[string]string{}, mapFields: map[string]map[string]*string{}, mapKeys: map[string][]string{}, mapNested: map[string][]map[string]*yaml.Node{}, mapTypes: map[string]map[string]string{}, mapLenUsed: map[string]bool{}, objects: map[string]*objectDefault{}, factDefaults: map[string]factDefault{}, factUsed: map[string]bool{}, probes: map[string]*probe{}, circuit: name, changedStep: map[string]changedSource{}, pathRules: map[string][]string{}, stateRules: map[string][]string{}, handlerState: map[string]bool{}}
-	c := &converter{dir: dir, role: r, depsCalled: depsCalled, entry: entry, notified: map[string]bool{}, hostModules: hostModules}
+	c := &converter{dir: dir, root: root, rootDir: dir, role: r, depsCalled: depsCalled, entry: entry, notified: map[string]bool{}, hostModules: hostModules}
 	r.varFiles = c.otherVarFiles()
 
 	f := hclwrite.NewEmptyFile()
@@ -979,6 +984,7 @@ func convertRoleDir(dir string, depsCalled bool, entry map[string]string, loopVa
 	if r.readsVersion {
 		files["README.md"] = append(files["README.md"], "\nSome of the role's tasks test `ansible_version`, the version of Ansible running the play. A circuit has no Ansible, so each test is read as it comes out on every ansible-core from "+ansibleCoreFloor+" on; a test that comes out differently across those stays for review.\n"...)
 	}
+	c.reportLinksOut()
 	c.res.Files = files
 	c.res.Variables = slices.Concat(order, used, looped, slices.Sorted(maps.Keys(r.factUsed)))
 	return c.res, nil
@@ -1240,7 +1246,7 @@ func (r *role) loadableVarFiles(name string) (loadable, ignored []string, unmode
 // be read is left out; it only makes the reason less specific.
 func (c *converter) otherVarFiles() map[string][]string {
 	out := map[string][]string{}
-	matches, _ := filepath.Glob(c.path("vars/*"))
+	matches := c.glob("vars", "*")
 	sort.Strings(matches)
 	for _, m := range matches {
 		base := filepath.Base(m)
@@ -1248,7 +1254,7 @@ func (c *converter) otherVarFiles() map[string][]string {
 		if (ext != ".yml" && ext != ".yaml") || strings.TrimSuffix(base, ext) == "main" {
 			continue
 		}
-		src, err := os.ReadFile(m)
+		src, err := c.readFile(m)
 		var doc yaml.Node
 		if err != nil || parse(src, &doc) != nil || len(doc.Content) == 0 {
 			continue
@@ -1295,7 +1301,7 @@ func (c *converter) main(body *hclwrite.Body, sub string) (*yaml.Node, string) {
 			c.note(body, sub, rel, 0, "keeps its "+sub+" in a directory of files, which the converter can't read yet")
 			return nil, rel
 		}
-		src, err := os.ReadFile(c.path(rel))
+		src, err := c.readFile(c.path(rel))
 		var doc yaml.Node
 		if err == nil {
 			err = parse(src, &doc)
@@ -1662,7 +1668,7 @@ var (
 // file(), is Unicode NFC; file() returns a cty string, which OpenTofu
 // composes, where Ansible copies the bytes as they are.
 func (in *input) nfcFile(key, p string) bool {
-	b, err := os.ReadFile(filepath.Join(in.dir, p))
+	b, err := in.readFile(p)
 	if err != nil {
 		in.fail(fmt.Sprintf("%s can't be read: %s", p, err))
 		return false
@@ -1675,7 +1681,7 @@ func (in *input) nfcFile(key, p string) bool {
 }
 
 func (in *input) copy(p string) {
-	b, err := os.ReadFile(filepath.Join(in.dir, p))
+	b, err := in.readFile(p)
 	if err != nil {
 		in.fail(fmt.Sprintf("%s can't be read: %s", p, err))
 		return
