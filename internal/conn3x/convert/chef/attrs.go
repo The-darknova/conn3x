@@ -328,6 +328,11 @@ func (c *conv) value(v ruby.Value) (any, string) {
 			}
 			switch x := x.(type) {
 			case string:
+				// Charged before it's copied, as many reads of one large
+				// value would make text larger still.
+				if !c.hold(0, len(x)) {
+					return nil, fmt.Sprintf("puts more in text at line %d than the run may hold", p.Line)
+				}
 				b.WriteString(x)
 			case sym:
 				b.WriteString(string(x))
@@ -644,6 +649,9 @@ func and(conds ...string) string {
 func (c *conv) walk(rel string, ss []ruby.Stmt, when, why string) error {
 	for _, s := range ss {
 		switch {
+		case c.full:
+			// The run goes to review, and nothing more is read for it.
+			return nil
 		case s.Kind == ruby.Assign:
 			under := ""
 			if why != "" {
@@ -708,6 +716,11 @@ func (c *conv) walk(rel string, ss []ruby.Stmt, when, why string) error {
 				if it.s, w = c.resolve(s); w != "" {
 					it.why = w
 				}
+			}
+			// Charged before the step is made, which copies and scans what
+			// it holds.
+			if !c.hold(1, size([]ruby.Stmt{it.s})+c.readSource(rel, it.s)) {
+				return nil
 			}
 			c.items = append(c.items, it)
 		}
