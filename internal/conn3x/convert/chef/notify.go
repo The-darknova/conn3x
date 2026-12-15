@@ -49,9 +49,12 @@ type res struct {
 	task, why string
 	st        step
 	label     string
-	notify    []string // the handlers its step notifies
-	flush     string   // the flush after its step
-	handled   bool     // a handler acts for it
+	notify    []string   // the handlers its step notifies
+	flush     string     // the flush after its step
+	handled   bool       // a handler acts for it
+	pre       bool       // a prereq acts for it
+	pres      []*handler // the prereqs before its step
+	probe     string     // the probe its step's only_if reads
 }
 
 // notif is one notification: when from's step changes, Chef runs action
@@ -62,6 +65,7 @@ type notif struct {
 	from, to, by, line, n int
 	action, verb          string
 	now                   bool
+	before                bool
 	h                     *handler
 }
 
@@ -97,12 +101,31 @@ var refType = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 // writes them.
 func (c *conv) run() {
 	rs := make([]*res, len(c.items))
+	// A probe waits for the steps above it, not for a flush, where Chef
+	// runs :immediately notifications before the guards below them.
+	flushAt := len(c.items)
+	for i, it := range c.items {
+		for _, p := range it.s.Body {
+			if a := p.Args; len(a) == 3 && (a[2].Str == "immediately" || a[2].Str == "immediate") {
+				// A subscribes can flush after a resource anywhere.
+				flushAt = min(flushAt, i)
+				if p.Name == "subscribes" {
+					flushAt = -1
+				}
+			}
+		}
+	}
 	for i, it := range c.items {
 		rs[i] = &res{item: it, task: taskOf(it.s), why: it.why}
 		if it.why == "" {
 			rs[i].st, rs[i].why = c.stepOf(it.rel, it.s)
 			if it.vary != nil {
 				rs[i].why = c.varied(it, &rs[i].st, rs[i].why)
+			}
+			if rs[i].why == "" && rs[i].st.probe != "" && it.when != "" {
+				rs[i].why = "has a guard in an if or case, and a probe runs on every host"
+			} else if rs[i].why == "" && rs[i].st.probe != "" && i > flushAt {
+				rs[i].why = "has a guard, and a probe doesn't wait for the :immediately notifications Chef runs above it"
 			}
 		}
 	}
@@ -114,21 +137,56 @@ func (c *conv) run() {
 				name = fmt.Sprintf("%s_line_%d", r.s.Name, r.s.Line)
 			}
 			r.label = convert.Unique(convert.Slug(name), c.used)
+			if r.st.probe != "" {
+				// A probe named with __ would read as another circuit's.
+				r.probe = convert.Unique(strings.ReplaceAll(r.label, "__", "_")+"_guards", c.used)
+			}
 		}
 	}
-	hs := c.handlers(rs, ns)
+	// A :before notification becomes a prereq, not a handler.
+	var pre []notif
+	k := 0
+	for _, n := range ns {
+		if n.before {
+			pre = append(pre, n)
+		} else {
+			ns[k] = n
+			k++
+		}
+	}
+	hs := c.handlers(rs, ns[:k])
+	for _, n := range pre {
+		rs[n.from].pres = append(rs[n.from].pres, n.h)
+		rs[n.to].pre = true
+	}
 	for _, r := range rs {
+		for _, h := range r.pres {
+			t := rs[h.to]
+			c.block("prereq", convert.Unique(convert.Slug(fmt.Sprintf("%s_line_%d_before", t.s.Name, t.s.Line)), c.used), t, h, r.label)
+		}
 		c.write(r)
 	}
 	for _, h := range hs {
-		t := rs[h.to]
-		c.body.AppendNewline()
-		convert.Comment(c.body, fmt.Sprintf("Chef: %s line %d, %s, when notified to :%s", t.rel, t.s.Line, t.task, h.action))
-		c.notes(t, h.st.notes)
-		hb := c.body.AppendNewBlock("handler", []string{h.label}).Body()
-		c.when(hb, t.when)
-		setAttrs(hb.AppendNewBlock(h.st.block, nil).Body(), h.st.attrs)
+		c.block("handler", h.label, rs[h.to], h, "")
 	}
+}
+
+// block writes h, for Chef's notifications to t, as a handler, or as a
+// prereq before the step before.
+func (c *conv) block(kind, label string, t *res, h *handler, before string) {
+	c.body.AppendNewline()
+	convert.Comment(c.body, fmt.Sprintf("Chef: %s line %d, %s, when notified to :%s", t.rel, t.s.Line, t.task, h.action))
+	notes := h.st.notes
+	if before != "" {
+		notes = append([]string{beforeNote}, notes...)
+	}
+	c.notes(t, notes)
+	b := c.body.AppendNewBlock(kind, []string{label}).Body()
+	if before != "" {
+		b.SetAttributeRaw("before", ident("[step."+before+"]"))
+	}
+	c.when(b, t.when)
+	setAttrs(b.AppendNewBlock(h.st.block, nil).Body(), h.st.attrs)
 }
 
 // notifs reads the notifications of each resource that converts, leaving
@@ -175,7 +233,7 @@ func notifOf(rs []*res, i, k int, p ruby.Stmt) (notif, string) {
 		case "immediately", "immediate":
 			n.now = true
 		case "before":
-			return n, at + " with :before, which the converter doesn't convert yet"
+			n.before = true
 		default:
 			return n, at + " with a timer Chef doesn't have"
 		}
@@ -215,6 +273,7 @@ func (c *conv) settle(rs []*res, ns []notif) []notif {
 	type key struct {
 		to     int
 		action string
+		before bool
 	}
 	hs := map[key]*handler{}
 	for changed := true; changed; {
@@ -223,7 +282,7 @@ func (c *conv) settle(rs []*res, ns []notif) []notif {
 			if rs[n.by].why != "" {
 				continue
 			}
-			k := key{n.to, n.action}
+			k := key{n.to, n.action, n.before}
 			if hs[k] == nil && rs[n.to].why == "" {
 				hs[k] = handlerOf(rs[n.to], n.action)
 				hs[k].to = n.to
@@ -259,8 +318,12 @@ func notifWhy(rs []*res, n notif, h *handler) string {
 		return at + ", and the resource does nothing unless notified, where a handler can't notify another"
 	case rs[n.from].st.attrs == nil:
 		return fmt.Sprintf("%s for the resource at %s line %d, which does nothing unless notified, where a handler can't notify another", at, other.rel, other.s.Line)
+	case n.before && !commandLike(rs[n.to].s.Name):
+		return at + " with :before for other than an execute or bash"
 	case h.why != "":
 		return at + ", and " + h.why
+	case n.before && guarded(rs[n.from].s):
+		return at + " with :before on a guarded resource"
 	}
 	return ""
 }
@@ -436,6 +499,20 @@ func interleave(ns []notif, a, b *handler) bool {
 	}
 	for i, n := range ns {
 		if !n.now && n.h == b && i < lastA {
+			return true
+		}
+	}
+	return false
+}
+
+// beforeNote is on every prereq: what Cinc showed of :before, in
+// testdata/loops.cinc.json, against what a prereq does.
+const beforeNote = "Chef runs :before just before the resource, where it changes; a prereq runs before any step, where the plan shows its step changing, and everywhere on the first apply. The apply stops if the plan then differs."
+
+// guarded is whether s, a resource, has a guard.
+func guarded(s ruby.Stmt) bool {
+	for _, p := range s.Body {
+		if p.Name == "not_if" || p.Name == "only_if" || p.Name == "creates" {
 			return true
 		}
 	}

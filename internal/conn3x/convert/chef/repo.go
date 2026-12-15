@@ -165,6 +165,9 @@ func ConvertRepo(dir, runList, nodes, env string, path []string) (convert.Result
 		}
 		g.nodes, g.runs = append(g.nodes, n), append(g.runs, x)
 	}
+	// Every node's run spends from one budget, so many nodes can't
+	// expand more loops than one run may.
+	spent := &budget{}
 	var datas, circuits []byte
 	used := map[string]int{}
 	hd := map[string]map[string]any{}
@@ -195,6 +198,11 @@ func ConvertRepo(dir, runList, nodes, env string, path []string) (convert.Result
 		for i, n := range g.nodes {
 			c := newConv(path)
 			defer c.close()
+			// Nodes with the same recipes make the same loops: the first
+			// node's run is charged for them all.
+			if i == 0 {
+				c.spent = spent
+			}
 			cs, names = append(cs, c), append(names, n.name)
 			// One table of .tftpl files for every circuit, which share
 			// templates/.
@@ -222,7 +230,18 @@ func ConvertRepo(dir, runList, nodes, env string, path []string) (convert.Result
 			}
 		}
 		c := cs[0]
-		mergeRuns(names, cs, hd)
+		// A run left for review on one node, such as once the budget
+		// is spent, is left for review on all.
+		for _, o := range cs[1:] {
+			for _, w := range o.whole {
+				if !slices.Contains(c.whole, w) {
+					c.whole = append(c.whole, w)
+				}
+			}
+		}
+		if len(c.whole) == 0 {
+			mergeRuns(names, cs, hd)
+		}
 		hosts.WriteString("}")
 		h := ident(hosts.String())
 		what := "The run list " + runList + ", which Chef expands to " + strings.Join(g.recipes, ", ")
@@ -535,6 +554,7 @@ func (c *conv) varied(it item, st *step, why string) string {
 	for _, f := range st.files {
 		all.Write(f)
 	}
+	all.WriteString(st.probe)
 	for _, a := range st.attrs {
 		all.WriteString(a.raw)
 		if a.raw == "" {
