@@ -1,8 +1,8 @@
 // Copyright (c) The Conn3x Authors
 // SPDX-License-Identifier: MPL-2.0
 
-// Package tls makes TLS private keys and self-signed certificates on a
-// host with its own openssl, so a private key never leaves the host.
+// Package tls manages TLS keys, certificates and Diffie-Hellman parameters
+// on a host with its own openssl, so private keys never leave the host.
 package tls
 
 import (

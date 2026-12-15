@@ -73,6 +73,7 @@ var circuitModules = map[string]string{
 	"package_sources":      "conn3x_package_sources",
 	"download":             "conn3x_download",
 	"tls_private_key":      "conn3x_tls_private_key",
+	"tls_dh_params":        "conn3x_tls_dh_params",
 	"ssh_keypair":          "conn3x_ssh_keypair",
 	"tls_self_signed_cert": "conn3x_tls_self_signed_cert",
 	"tls_csr":              "conn3x_tls_csr",

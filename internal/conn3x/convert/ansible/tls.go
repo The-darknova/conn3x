@@ -54,6 +54,32 @@ func privateKeyModule(in *input) ([]step, string) {
 	return one("tls_private_key", in.owners(attrs))
 }
 
+// dhParamsModule converts community.crypto.openssl_dhparam. Ansible defaults
+// to 4096 bits; Conn3x's standalone step defaults to 2048, so set it here.
+func dhParamsModule(in *input) ([]step, string) {
+	in.state("present", "present")
+	if in.bool("force", false) {
+		return nil, "sets force; a tls_dh_params step keeps valid parameters of the requested size"
+	}
+	if in.bool("backup", false) {
+		return nil, "sets backup; a tls_dh_params step doesn't keep a backup when replacing parameters"
+	}
+	size := 4096
+	if v := in.str("size"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 2048 || n > 8192 || n%256 != 0 {
+			return nil, "sets size " + v + "; a tls_dh_params step supports multiples of 256 from 2048 to 8192 bits"
+		}
+		size = n
+	}
+	attrs := []attr{s("path", in.str("path")), {key: "size", val: cty.NumberIntVal(int64(size))}}
+	if m, ok := in.mode("mode"); ok {
+		attrs = append(attrs, m)
+	}
+	in.ignore("return_content", "backup", "select_crypto_backend", "unsafe_writes")
+	return one("tls_dh_params", in.owners(attrs))
+}
+
 // csrModule converts community.crypto.openssl_csr for a common name and
 // DNS and IP alternative names, the request a tls_csr step makes. Other
 // subject fields and extensions go to review, since the request would ask

@@ -13,6 +13,14 @@ circuit "tls" {
       name = "openssl"
     }
   }
+  step "dh_params" {
+    tls_dh_params {
+      path  = "/etc/conn3x-tls/dh.pem"
+      size  = {{.DHSize}}
+      mode  = "0640"
+      group = "{{.Group}}"
+    }
+  }
   step "key" {
     tls_private_key {
       path  = "/etc/conn3x-tls/web.key"

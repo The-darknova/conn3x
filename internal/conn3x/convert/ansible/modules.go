@@ -1077,6 +1077,7 @@ var modules = map[string]func(*input) ([]step, string){
 	"cron":                    cronModule,
 	"sysctl":                  sysctlModule,
 	"openssl_privatekey":      privateKeyModule,
+	"openssl_dhparam":         dhParamsModule,
 	"openssh_keypair":         sshKeypairModule,
 	"openssl_csr":             csrModule,
 	"x509_certificate":        x509Module,

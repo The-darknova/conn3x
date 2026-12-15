@@ -103,6 +103,58 @@ func applyTLSKey(ctx context.Context, req providers.ApplyResourceChangeRequest) 
 		})
 }
 
+func tlsDHParamsSchema() providers.Schema {
+	return providers.Schema{Block: &configschema.Block{
+		Description: "Diffie-Hellman parameters generated on the host with its openssl.",
+		Attributes: map[string]*configschema.Attribute{
+			"id":        {Type: cty.String, Computed: true},
+			"revision":  revisionAttr(),
+			"path":      {Type: cty.String, Required: true, Description: "Absolute path of the DH parameter file."},
+			"size":      {Type: cty.Number, Optional: true, Description: "Size in bits. Defaults to 2048."},
+			"mode":      {Type: cty.String, Optional: true, Description: "Octal permissions. Defaults to \"0644\" for new files; an existing file's mode is kept when unset."},
+			"owner":     {Type: cty.String, Optional: true, Description: "Owner. Unset keeps the file's."},
+			"group":     {Type: cty.String, Optional: true, Description: "Group. Unset keeps the file's."},
+			"on_remove": {Type: cty.String, Optional: true, Computed: true, Description: "\"forget\" (default) leaves the file, \"delete\" removes it."},
+			"in_sync":   {Type: cty.Bool, Computed: true, Description: "Whether the file holds valid DH parameters of the requested size and mode."},
+		},
+		BlockTypes: map[string]*configschema.NestedBlock{"ssh": connectionBlock()},
+	}}
+}
+
+func tlsDHParamsFrom(v cty.Value) tls.DHParams {
+	return tls.DHParams{Path: stringOr(v.GetAttr("path"), ""), Size: intOr(v.GetAttr("size"), 0),
+		Mode: stringOr(v.GetAttr("mode"), ""), Owner: stringOr(v.GetAttr("owner"), ""), Group: stringOr(v.GetAttr("group"), "")}
+}
+
+func planTLSDHParams(req providers.PlanResourceChangeRequest) providers.PlanResourceChangeResponse {
+	return planSynced(req, "tls_dh_params", []string{"path"}, []string{"size", "mode", "owner", "group"})
+}
+
+func readTLSDHParams(ctx context.Context, req providers.ReadResourceRequest) providers.ReadResourceResponse {
+	return readPathResource(ctx, req, func(ctx context.Context, h *hostConn, prior cty.Value) (cty.Value, error) {
+		d := tlsDHParamsFrom(prior)
+		s, err := tls.ReadDHParams(ctx, h, d.Path)
+		if err != nil {
+			return cty.NilVal, err
+		}
+		return withSync(prior, d.Matches(s)), nil
+	})
+}
+
+func applyTLSDHParams(ctx context.Context, req providers.ApplyResourceChangeRequest) providers.ApplyResourceChangeResponse {
+	return applyPathResource(ctx, req,
+		func(ctx context.Context, h *hostConn, planned cty.Value) (cty.Value, error) {
+			d := tlsDHParamsFrom(planned)
+			if err := tls.ApplyDHParams(ctx, h, d); err != nil {
+				return cty.NilVal, fmt.Errorf("tls_dh_params %s: %w", d.Path, err)
+			}
+			return withSync(planned, true), nil
+		},
+		func(ctx context.Context, h *hostConn, prior cty.Value) error {
+			return tls.DeleteDHParams(ctx, h, tlsDHParamsFrom(prior).Path)
+		})
+}
+
 func tlsCertSchema() providers.Schema {
 	return providers.Schema{Block: &configschema.Block{
 		Description: "A self-signed certificate for a key already on the host, such as one from tls_private_key, made with the host's openssl and renewed before it expires.",
