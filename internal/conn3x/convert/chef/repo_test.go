@@ -13,7 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zclconf/go-cty/cty"
 	"gopkg.in/yaml.v3"
+
+	"github.com/opentofu/opentofu/internal/conn3x/convert/chef/ruby"
 )
 
 // cincRepoRun is one case of testdata/repo.cinc.json.
@@ -605,5 +608,67 @@ func TestTemplateMashKey(t *testing.T) {
 	}
 	if got := render(t, res)["/v"][0]; got != "v\n" {
 		t.Errorf("rendered %q", got)
+	}
+}
+
+// The other nodes' runs keep only what the first node's templates read
+// of their attributes: each kind of read in a tag, a printed symbol path,
+// an if's ==, an elsif, an unless and an each, still finds a node whose
+// value differs, and none finds one where the nodes agree.
+func TestPeerTemplateReads(t *testing.T) {
+	tmpl := "<%= node[:s][:k] %>\n<% if node['s']['f'] == 'no' %>\na\n<% elsif node['s']['g'] %>\nb\n<% end %>\n" +
+		"<% unless node['s']['u'] %>\nc\n<% end %>\n<% node['s']['l'].each do |i| %>\n<%= i %>\n<% end %>\n"
+	attrs := "default['s']['k'] = 'k'\ndefault['s']['f'] = 'yes'\ndefault['s']['g'] = true\ndefault['s']['u'] = false\ndefault['s']['l'] = ['x']\n"
+	node := func(n, normal string) string {
+		return `{"name": "` + n + `", "run_list": ["recipe[s]"], "normal": {"s": {` + normal + `}}}`
+	}
+	for _, c := range []struct{ normal, want string }{
+		{"", ""},
+		{`"k": "j"`, "reads node['s']['k'], which differs by node"},
+		{`"f": "maybe"`, "reads node['s']['f'], which differs by node"},
+		{`"g": false`, "reads node['s']['g'], which differs by node"},
+		{`"u": true`, "reads node['s']['u'], which differs by node"},
+		{`"l": ["y"]`, "reads node['s']['l'], which differs by node"},
+	} {
+		t.Run(c.normal, func(t *testing.T) {
+			dir, nodes := chefRepoOf(t, "template '/t' do\n  source 't.erb'\nend\n",
+				map[string]string{"cookbooks/s/templates/t.erb": tmpl, "cookbooks/s/attributes/default.rb": attrs},
+				map[string]string{"a": node("a", ""), "b": node("b", ""), "c": node("c", c.normal)})
+			res, err := ConvertRepo(dir, "", nodes, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.want == "" {
+				if res.Converted != 1 || len(res.Review) != 0 || string(res.Files["templates/s/t.tftpl"]) != "${node_s_k}\nb\nc\n%{ for i in node_s_l ~}\n${i}\n%{ endfor }" {
+					t.Fatalf("converted %d, review %+v, files %q", res.Converted, res.Review, res.Files)
+				}
+				return
+			}
+			if res.Converted != 0 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, c.want) {
+				t.Fatalf("converted %d, review %+v", res.Converted, res.Review)
+			}
+		})
+	}
+	// Two paths a join of their keys would make one: node c's a.b differs.
+	dir, nodes := chefRepoOf(t, "template '/t' do\n  source 't.erb'\nend\n",
+		map[string]string{"cookbooks/s/templates/t.erb": "v=<%= node['a']['b'] %>\nw=<%= node['a\x00b'] %>\n"},
+		map[string]string{"a": `{"name": "a", "run_list": ["recipe[s]"], "normal": {"a": {"b": "same"}, "a\u0000b": "same"}}`,
+			"c": `{"name": "c", "run_list": ["recipe[s]"], "normal": {"a": {"b": "DIFF"}, "a\u0000b": "same"}}`})
+	res, err := ConvertRepo(dir, "", nodes, "", nil)
+	if err != nil || res.Converted != 0 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "reads node['a']['b'], which differs by node") {
+		t.Fatalf("%v, converted %d, review %+v", err, res.Converted, res.Review)
+	}
+}
+
+// A template read another node's run didn't keep goes to review, never
+// to the first node's value, even nil, which a read that found nothing
+// would give too.
+func TestPeerReadNotKept(t *testing.T) {
+	c := newConv(nil)
+	c.attr.lv[0] = map[string]any{"s": map[string]any{"v": nil}}
+	c.peers = []*conv{{peer: true, reads: map[string]peerRead{}}}
+	tm := &erbTmpl{c: c, vars: map[string]ruby.Value{}, pass: map[string]cty.Value{}}
+	if _, why := tm.Print("node['s']['v']", true); why != "reads node['s']['v'], which differs by node" {
+		t.Fatalf("%q", why)
 	}
 }
