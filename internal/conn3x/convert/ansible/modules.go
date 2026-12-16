@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"math"
@@ -90,7 +91,9 @@ type input struct {
 	args     map[string]*yaml.Node
 	vars     map[string]string
 	dir      string
-	read     func(p string) ([]byte, error) // the converter's readFile
+	read     func(p string) ([]byte, error) // the converter's source
+	spent    *spend                         // the run's budget, nil for none
+	work     *int                           // set for a loop item's check: its task's bytes so far
 	used     map[string]bool
 	problem  string
 	loop     bool   // the task loops, so {{ item }} means the current item
@@ -597,6 +600,9 @@ func (in *input) render(key, s string) string {
 			return in.factRef(key, name, mark, local, lits, inPath, s, refs, ref, m)
 		}
 		if v, ok := in.vars[name]; ok {
+			if !in.charge(len(v)) {
+				return m
+			}
 			return v
 		}
 		if _, ok := hostFacts[name]; ok && in.role != nil {
@@ -907,7 +913,11 @@ func linkOutWhy(err error) string {
 // on this machine into the circuit. A file not read for that is listed for
 // review, as a read that treats a file it can't read as absent wouldn't
 // say why.
-func (c *converter) readFile(p string) ([]byte, error) {
+func (c *converter) readFile(p string) ([]byte, error) { return c.readMax(p, 0) }
+
+// readMax is readFile, refusing a regular file larger than max bytes
+// unread when max isn't 0.
+func (c *converter) readMax(p string, max int64) ([]byte, error) {
 	root, dir := c.root, c.rootDir
 	if root == nil {
 		var err error
@@ -921,7 +931,20 @@ func (c *converter) readFile(p string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := root.ReadFile(rel)
+	var b []byte
+	if max == 0 {
+		b, err = root.ReadFile(rel)
+	} else if f, oerr := root.Open(rel); oerr != nil {
+		err = oerr
+	} else {
+		// Read to one byte past max, not by a size taken first, which
+		// the file could outgrow before it's read.
+		b, err = io.ReadAll(io.LimitReader(f, max+1))
+		f.Close()
+		if err == nil && int64(len(b)) > max {
+			return nil, tooBig(max)
+		}
+	}
 	if convert.LinkOut(err) {
 		if c.linksOut == nil {
 			c.linksOut = map[string]bool{}

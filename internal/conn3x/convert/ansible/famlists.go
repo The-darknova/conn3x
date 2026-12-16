@@ -169,7 +169,7 @@ func (c *converter) mentionedOutsideTasks(y string) bool {
 			if err != nil || e.IsDir() || found {
 				return nil
 			}
-			if src, err := c.readFile(p); err == nil && word.Match(src) {
+			if c.mentions(p, y, word) {
 				found = true
 			}
 			return nil
