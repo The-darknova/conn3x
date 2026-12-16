@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
@@ -1283,7 +1284,7 @@ func copyModule(in *input) ([]step, string) {
 	switch {
 	case in.has("content"):
 		content := in.str("content")
-		if convert.LooksSecret(content) {
+		if secretText(content) {
 			return nil, "has content that looks like it holds a secret, such as a password or a private key; a step would copy it into the plan and state"
 		}
 		attrs = append(attrs, s("content", content))
@@ -1519,6 +1520,12 @@ func lineModule(in *input) ([]step, string) {
 			attrs = append(attrs, s("regexp", regexp.QuoteMeta(text)))
 		} else {
 			attrs = in.optional(attrs, "regexp", "regexp", "regex")
+		}
+	}
+	// The line as rendered, so a variable that holds a secret counts.
+	for _, a := range attrs {
+		if a.key == "line" && secretText(a.val.AsString()) {
+			return nil, "has a line that " + looksSecret + ", such as a password or a token; a step would write it into the plan and state"
 		}
 	}
 	in.ignore("backrefs")
@@ -4163,6 +4170,44 @@ func composeModule(in *input) ([]step, string) {
 // A program no PATH holds, such as cd on Debian, fails as it does in
 // Ansible.
 func commandLine(in *input) (string, string) {
+	cmd, why := commandText(in)
+	if why == "" && secretText(cmd) {
+		return "", secretCommand
+	}
+	return cmd, why
+}
+
+// looksSecret is in every reason a value that looks like a secret gives, so
+// a loop's reason can leave the item out.
+const looksSecret = "looks like it holds a secret"
+
+const secretCommand = "has a command that " + looksSecret + ", such as a password or a token; a step would keep it in the plan and state"
+
+// secretText is convert.LooksSecret on rendered text, with each reference
+// the converter marked read as ${expr}, as it's written out: a variable
+// is no secret, though the marker would pass for a literal value. The
+// text is tried again with each reference joined to text after it left
+// out, so the literal in password={{ pre }}-x is checked alone, since the
+// pattern skips a value that opens with ${. A reference before a space, a
+// quote or the end stays, as an empty ${}, so the word after it, as in
+// --password={{ pw }} --host=db1, isn't read as its value.
+func secretText(s string) bool {
+	if convert.LooksSecret(marks.ReplaceAllString(s, "$${${1}}")) {
+		return true
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range marks.FindAllStringIndex(s, -1) {
+		b.WriteString(s[last:m[0]])
+		if r, _ := utf8.DecodeRuneInString(s[m[1]:]); m[1] == len(s) || unicode.IsSpace(r) || strings.ContainsRune("\"'`", r) {
+			b.WriteString("${}")
+		}
+		last = m[1]
+	}
+	return last > 0 && convert.LooksSecret(b.String()+s[last:])
+}
+
+func commandText(in *input) (string, string) {
 	if in.has("argv") {
 		return commandArgvLine(in)
 	}
@@ -4463,7 +4508,11 @@ func commandModule(in *input) ([]step, string) {
 			if why := yaml11Retyped("environment "+k, v); why != "" {
 				return nil, why
 			}
-			env[k] = cty.StringVal(in.render("environment", v.Value))
+			val := in.render("environment", v.Value)
+			if secretText(k + "=" + val) {
+				return nil, "sets an environment variable that " + looksSecret + ", such as a password or a token; a step would keep it in the plan and state"
+			}
+			env[k] = cty.StringVal(val)
 		}
 		if len(env) > 0 {
 			attrs = append(attrs, attr{key: "environment", val: cty.MapVal(env)})
@@ -4517,6 +4566,9 @@ func scriptModule(in *input) ([]step, string) {
 	}
 	if in.has("chdir") {
 		cmd = "cd " + shellQuote(in.str("chdir")) + " && " + cmd
+	}
+	if secretText(cmd) {
+		return nil, secretCommand
 	}
 	attrs := []attr{s("command", `conn3x_script=$(mktemp) && cat >"$conn3x_script" && `+cmd+` </dev/null; rc=$?; rm -f "$conn3x_script"; exit $rc`)}
 	for _, k := range []string{"creates", "removes"} {

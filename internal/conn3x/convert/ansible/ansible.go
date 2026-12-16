@@ -218,7 +218,7 @@ func (c *converter) run(plays *yaml.Node) Result {
 		}
 		p := mapping(at.node)
 		hosts := scalar(p["hosts"])
-		name := convert.Slug(firstNonEmpty(scalar(p["name"]), hosts, fmt.Sprintf("play_%d", i+1)))
+		name := convert.Slug(firstNonEmpty(hideName(scalar(p["name"])), hosts, fmt.Sprintf("play_%d", i+1)))
 		name = convert.Unique(name, used)
 		circuits = append(circuits, c.play(name, hosts, p, at.node, used)...)
 	}
@@ -507,15 +507,15 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 			c.listening(hname, "")
 			why := "only runs systemctl daemon-reload, which Conn3x does itself before a service step or handler acts on a unit whose file changed, so it has no handler here. If it was for a unit nothing restarts, such as a timer, add a command step that runs systemctl daemon-reload"
 			cb.AppendNewline()
-			convert.Comment(cb, fmt.Sprintf("TODO(convert): Handler %q (%s line %d) %s.", hname, c.file, h.Line, why))
-			c.res.Notes = append(c.res.Notes, Issue{Task: hname, File: c.file, Line: h.Line, Reason: readableReason(why)})
+			convert.Comment(cb, fmt.Sprintf("TODO(convert): Handler %q (%s line %d) %s.", hideName(hname), c.file, h.Line, why))
+			c.res.Notes = append(c.res.Notes, Issue{Task: hideName(hname), File: c.file, Line: h.Line, Reason: readableReason(why)})
 			continue
 		}
 		kind, attrs, hname, when := c.handler(cb, h, vars)
 		if attrs == nil {
 			continue
 		}
-		id := convert.Unique(convert.Slug(hname), usedH)
+		id := convert.Unique(convert.Slug(hideName(hname)), usedH)
 		handlers[hname] = id
 		c.listening(hname, id)
 		hb := hclwrite.NewBlock("handler", []string{id})
@@ -635,7 +635,7 @@ func (c *converter) steps(cb *hclwrite.Body, taskNodes []taskAt, handlerNodes []
 		}
 		if src, ok := c.jsonRead[t.node]; ok {
 			cb.AppendNewline()
-			convert.Comment(cb, fmt.Sprintf("Task %q (%s line %d) reads %s for the next task, whose json_value steps edit it in place.", scalar(mapping(t.node)["name"]), t.file, t.node.Line, src))
+			convert.Comment(cb, fmt.Sprintf("Task %q (%s line %d) reads %s for the next task, whose json_value steps edit it in place.", hideName(scalar(mapping(t.node)["name"])), t.file, t.node.Line, src))
 			c.res.Converted++
 			continue
 		}
@@ -1408,7 +1408,7 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 			p.passed = p.passed || p.shadowedBy == node
 		}
 	}
-	name := scalar(t["name"])
+	name := hideName(scalar(t["name"]))
 	noLog := c.hidesValues(node)
 	if why := c.noLogFirst(node, t); noLog && why != "" {
 		c.issue(body, name, node, why)
@@ -1793,10 +1793,13 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 				why = one.problem
 			}
 			switch {
+			case strings.Contains(why, looksSecret):
+				// The item may be the secret, which the pattern can't see alone.
+				reason = "loops over items, and for one of them: " + why
 			case why != "":
-				reason = fmt.Sprintf("loops over %q, and for that item: %s", it, why)
+				reason = fmt.Sprintf("loops over %q, and for that item: %s", hideName(it), why)
 			case !sameForItem(steps, got, markRefs(it, vars, c.role)):
-				reason = fmt.Sprintf("loops over %q, which Ansible reads differently from the other items, such as a package name it splits at a comma; write the task once per item", it)
+				reason = fmt.Sprintf("loops over %q, which Ansible reads differently from the other items, such as a package name it splits at a comma; write the task once per item", hideName(it))
 			}
 		}
 		// Written maps can be checked the same way, each item's fields
@@ -2043,7 +2046,7 @@ func (c *converter) task(body *hclwrite.Body, node *yaml.Node, playBecome bool, 
 	for _, n := range listOf(t["notify"]) {
 		ids, ok := c.notifyTargets(handlers, n)
 		if !ok {
-			c.issue(body, name, node, fmt.Sprintf("notifies %q, which could not be converted", n))
+			c.issue(body, name, node, fmt.Sprintf("notifies %q, which could not be converted", hideName(n)))
 			return
 		}
 		for _, h := range ids {
@@ -2348,6 +2351,7 @@ func (c *converter) playIssue(body *hclwrite.Body, play string, node *yaml.Node,
 
 // issue records a task for review and leaves it in the output as comments.
 func (c *converter) issue(body *hclwrite.Body, name string, node *yaml.Node, reason string) {
+	name = hideName(name)
 	reason = readableReason(reason)
 	// Another reason could quote one of the values no_log hides.
 	if c.hidesValues(node) && !strings.HasPrefix(reason, "sets no_log") {
@@ -2384,7 +2388,7 @@ func (c *converter) issue(body *hclwrite.Body, name string, node *yaml.Node, rea
 // secretKey names arguments whose values are secrets, such as a password.
 // secretName matches such a name: one of these words as the whole name or
 // after an underscore. key alone isn't one, as authorized_key's is public.
-const secretName = `(?:\w*_)?(?:password|passwd|pass|passphrase|credential|credentials|secret|token|api_?key|private_key|access_key|secret_key)`
+const secretName = `(?:\w*_)?(?:password|passwd|pwd|pass|passphrase|credential|credentials|secret|token|api_?key|private_key|access_key|secret_key)`
 
 var secretKey = regexp.MustCompile(`(?i)^` + secretName + `$`)
 
@@ -2407,6 +2411,17 @@ func hasAnchors(n *yaml.Node) bool {
 		}
 	}
 	return false
+}
+
+// hideName masks a task or handler name convert.LooksSecret matches, so a
+// reason, note, comment or step label can name the task: all of it, as
+// Salt's hide and Chef's mask do, since a match can stop short of the
+// secret.
+func hideName(s string) string {
+	if convert.LooksSecret(s) {
+		return "…"
+	}
+	return s
 }
 
 // redacted copies a task for echoing, with every secret-named value, at any
@@ -2738,7 +2753,7 @@ var flushKeys = map[string]bool{"name": true, "meta": true, "ansible.builtin.met
 // which doesn't convert.
 func (c *converter) flushHandlers(cb *hclwrite.Body, t taskAt, reviewed bool, used map[string]int) {
 	task := mapping(t.node)
-	name := scalar(task["name"])
+	name := hideName(scalar(task["name"]))
 	for _, k := range sortedKeys(task) {
 		if !flushKeys[k] {
 			c.issue(cb, name, t.node, "runs meta: flush_handlers with "+k+", which the converter can't translate yet")
