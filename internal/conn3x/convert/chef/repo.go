@@ -621,19 +621,21 @@ func put(hd map[string]map[string]any, host string, path []string, v string) boo
 // a whole text attribute, which then reads it from there, or says why it
 // can't.
 func (c *conv) varied(it item, st *step, why string) string {
-	var all strings.Builder
-	all.WriteString(st.name)
-	for _, n := range st.notes {
-		all.WriteString(n)
-	}
+	// What the step writes, in order, as strings.Count would read it
+	// joined; a file, which steps rendering one template share, is never
+	// copied, and is scanned once for each placeholder, in phCount.
+	var text []string
+	var files [][]byte
+	text = append(text, st.name)
+	text = append(text, st.notes...)
 	for _, f := range st.files {
-		all.Write(f)
+		files = append(files, f)
 	}
-	all.WriteString(st.probe)
+	tail := []string{st.probe}
 	for _, a := range st.attrs {
-		all.WriteString(a.raw)
+		tail = append(tail, a.raw)
 		if a.raw == "" {
-			all.Write(hclwrite.TokensForValue(a.v).Bytes())
+			tail = append(tail, string(hclwrite.TokensForValue(a.v).Bytes()))
 		}
 	}
 	for _, ph := range it.vary {
@@ -649,11 +651,103 @@ func (c *conv) varied(it item, st *step, why string) string {
 				n++
 			}
 		}
-		if n == 0 || strings.Count(all.String(), ph) != n {
+		if n == 0 || c.phCount(ph, text, files, tail) != n {
 			why = fmt.Sprintf("reads %s, which differs by node, where host data can't stand in", x[1])
 		}
 	}
 	return why
+}
+
+// phCount is strings.Count(ph) over text, files and tail joined, without
+// joining them: a KMP scan that starts over after each match, as Count's
+// leftmost, non-overlapping one does. A file, shared by the steps that
+// render one template, is searched once for the placeholders' prefix,
+// and then only where that is.
+func (c *conv) phCount(ph string, text []string, files [][]byte, tail []string) int {
+	fail := make([]int, len(ph))
+	for i, k := 1, 0; i < len(ph); i++ {
+		for k > 0 && ph[i] != ph[k] {
+			k = fail[k-1]
+		}
+		if ph[i] == ph[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	state, total := 0, 0
+	step := func(b byte) {
+		for state > 0 && b != ph[state] {
+			state = fail[state-1]
+		}
+		if b == ph[state] {
+			state++
+		}
+		if state == len(ph) {
+			total, state = total+1, 0
+		}
+	}
+	scan := func(b string) {
+		for i := 0; i < len(b); i++ {
+			step(b[i])
+		}
+	}
+	for _, t := range text {
+		scan(t)
+	}
+	for _, f := range files {
+		// A match running in from before the file is scanned out.
+		i := 0
+		for ; i < len(f) && state > 0; i++ {
+			step(f[i])
+		}
+		if len(f)-i < len(ph) || !strings.HasPrefix(ph, phPrefix) {
+			scan(string(f[i:]))
+			continue
+		}
+		// Every match after that starts with phPrefix; Count takes them
+		// leftmost first, each past the last's end.
+		end := i
+		for _, o := range c.prefixesIn(f) {
+			if o >= end && o+len(ph) <= len(f) && string(f[o:o+len(ph)]) == ph {
+				total, end = total+1, o+len(ph)
+			}
+		}
+		// The state the scan ends in: the longest end of the file, after
+		// the last match, that starts ph. What's left of the file is as
+		// long as ph, so no such end reaches back before it.
+		for k := len(ph) - 1; k > 0; k-- {
+			if len(f)-k >= end && string(f[len(f)-k:]) == ph[:k] {
+				state = k
+				break
+			}
+		}
+	}
+	for _, t := range tail {
+		scan(t)
+	}
+	return total
+}
+
+// prefixesIn is where phPrefix is in f, found once for each file's bytes.
+func (c *conv) prefixesIn(f []byte) []int {
+	k := [2]any{&f[0], len(f)}
+	if at, ok := c.prefixes[k]; ok {
+		return at
+	}
+	var at []int
+	for o := 0; ; o++ {
+		i := bytes.Index(f[o:], []byte(phPrefix))
+		if i < 0 {
+			break
+		}
+		o += i
+		at = append(at, o)
+	}
+	if c.prefixes == nil {
+		c.prefixes = map[[2]any][]int{}
+	}
+	c.prefixes[k] = at
+	return at
 }
 
 // expand expands list, a run list, for the environment env, as Chef does.
@@ -818,62 +912,24 @@ func (c *conv) bag(v ruby.Value) (any, string) {
 	if c.bags == nil {
 		return nil, at + "Chef reads from a chef-repo's data_bags/; convert the repo with -run-list or -nodes"
 	}
-	src, err := c.readFile(c.bags, "data_bags/"+n[0]+"/"+n[1]+".json")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, at + "isn't in data_bags/, so Chef fails the run"
-	} else if err != nil {
-		return nil, at + "the converter can't read: " + err.Error()
-	}
-	// The read went through the filesystem's case; Chef's on Linux doesn't.
-	if !c.listed("data_bags", n[0]) || !c.listed("data_bags/"+n[0], n[1]+".json") {
-		return nil, at + "isn't in data_bags/ by that exact name, so Chef fails the run"
-	}
-	m, why := fromJSON(src)
-	if why != "" {
-		return nil, at + why
-	}
-	// chef-zero gives the raw_data of an item written as the object,
-	// whatever it holds, if it's neither null nor false.
-	if rd := m["raw_data"]; m["json_class"] == "Chef::DataBagItem" && rd != nil && rd != false {
-		if m, _ = rd.(map[string]any); m == nil {
-			return nil, at + "has a raw_data that isn't an object, which Chef doesn't read as an item"
+	it, ok := c.bagItems[n]
+	if !ok {
+		it.m, it.why = c.bagItem(n)
+		if c.bagItems == nil {
+			c.bagItems = map[[2]string]bagItem{}
 		}
+		c.bagItems[n] = it
 	}
-	// DataBagItem.from_hash then takes any raw_data key as the item,
-	// json_class or not, which the converter doesn't follow.
-	if _, ok := m["raw_data"]; ok {
-		return nil, at + "has a raw_data key, which Chef reads as the item itself"
+	if it.why != "" {
+		return nil, at + it.why
 	}
-	// DataBagItem.from_hash deletes these from the item, so Chef reads
-	// nil from them.
-	delete(m, "chef_type")
-	delete(m, "json_class")
-	delete(m, "data_bag")
-	if m["id"] == nil {
-		m["id"] = n[1]
-	}
-	if sealed(m) || m["admins"] != nil && m["clients"] != nil {
-		return nil, at + "is encrypted, or chef-vault's; the converter decrypts nothing"
-	}
-	// An item encrypted in format 0 holds each value as bare base64 of AES
-	// blocks, with line breaks, which Go's decoder skips. Any one such
-	// value sends the item to review: a plain value shaped so is rare,
-	// and reviewing it costs less than writing ciphertext.
-	for k, x := range m {
-		s, _ := x.(string)
-		// A hex digest decodes so too; Chef's base64 never is all hex.
-		hex := strings.Trim(s, "0123456789abcdef") == ""
-		if b, err := base64.StdEncoding.DecodeString(s); k != "id" && !hex && err == nil && len(b) > 0 && len(b)%16 == 0 {
-			return nil, at + "has a value that looks like ciphertext; the converter decrypts nothing"
-		}
-	}
+	m := it.m
 	if len(p) == 0 {
 		return nil, at + "is the whole item, a Chef object rather than a hash"
 	}
 	var x any = m
 	for _, k := range p {
 		h, _ := x.(map[string]any)
-		var ok bool
 		if x, ok = h[k]; !ok {
 			return nil, at + "the item doesn't hold"
 		}
@@ -885,7 +941,71 @@ func (c *conv) bag(v ruby.Value) (any, string) {
 	if hasFloat(x) {
 		return nil, at + "holds a number with a fraction"
 	}
-	return x, ""
+	// A copy, as the item is read again by the next read of it.
+	return copyOf(x), ""
+}
+
+// bagItem is the item n, data_bag_item(BAG, ITEM), as Chef reads it,
+// or why the converter reads nothing of it, read once a conversion by
+// bag, which copies what it gives from it.
+func (c *conv) bagItem(n [2]string) (map[string]any, string) {
+	src, err := c.readFile(c.bags, "data_bags/"+n[0]+"/"+n[1]+".json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "isn't in data_bags/, so Chef fails the run"
+	} else if err != nil {
+		return nil, "the converter can't read: " + err.Error()
+	}
+	// The read went through the filesystem's case; Chef's on Linux doesn't.
+	if !c.listed("data_bags", n[0]) || !c.listed("data_bags/"+n[0], n[1]+".json") {
+		return nil, "isn't in data_bags/ by that exact name, so Chef fails the run"
+	}
+	m, why := fromJSON(src)
+	if why != "" {
+		return nil, why
+	}
+	// chef-zero gives the raw_data of an item written as the object,
+	// whatever it holds, if it's neither null nor false.
+	if rd := m["raw_data"]; m["json_class"] == "Chef::DataBagItem" && rd != nil && rd != false {
+		if m, _ = rd.(map[string]any); m == nil {
+			return nil, "has a raw_data that isn't an object, which Chef doesn't read as an item"
+		}
+	}
+	// DataBagItem.from_hash then takes any raw_data key as the item,
+	// json_class or not, which the converter doesn't follow.
+	if _, ok := m["raw_data"]; ok {
+		return nil, "has a raw_data key, which Chef reads as the item itself"
+	}
+	// DataBagItem.from_hash deletes these from the item, so Chef reads
+	// nil from them.
+	delete(m, "chef_type")
+	delete(m, "json_class")
+	delete(m, "data_bag")
+	if m["id"] == nil {
+		m["id"] = n[1]
+	}
+	if sealed(m) || m["admins"] != nil && m["clients"] != nil {
+		return nil, "is encrypted, or chef-vault's; the converter decrypts nothing"
+	}
+	// An item encrypted in format 0 holds each value as bare base64 of AES
+	// blocks, with line breaks, which Go's decoder skips. Any one such
+	// value sends the item to review: a plain value shaped so is rare,
+	// and reviewing it costs less than writing ciphertext.
+	for k, x := range m {
+		s, _ := x.(string)
+		// A hex digest decodes so too; Chef's base64 never is all hex.
+		hex := strings.Trim(s, "0123456789abcdef") == ""
+		if b, err := base64.StdEncoding.DecodeString(s); k != "id" && !hex && err == nil && len(b) > 0 && len(b)%16 == 0 {
+			return nil, "has a value that looks like ciphertext; the converter decrypts nothing"
+		}
+	}
+	return m, ""
+}
+
+// bagItem is what bagItem gave, kept for the conversion; m is never
+// changed.
+type bagItem struct {
+	m   map[string]any
+	why string
 }
 
 // listed is whether dir in the chef-repo lists name, exactly.

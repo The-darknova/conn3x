@@ -5,6 +5,8 @@ package chef
 
 import (
 	"encoding/json"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -596,6 +598,21 @@ func TestBagPlainValues(t *testing.T) {
 	}
 }
 
+// An item is read once a conversion, and each read gets a copy of it, so
+// an attribute set from one and then changed leaves the item as it is.
+func TestBagReadCopies(t *testing.T) {
+	read := "file '/%s' do\n  content data_bag_item('b', 'i')['h']['k']\nend\n"
+	dir, _ := chefRepoOf(t, fmt.Sprintf(read, "a")+"node.default['s']['h'] = data_bag_item('b', 'i')['h']\nnode.default['s']['h']['k'] = 'changed'\n"+
+		fmt.Sprintf(read, "b")+"file '/c' do\n  content node['s']['h']['k']\nend\n", map[string]string{"data_bags/b/i.json": `{"h": {"k": "v"}}`}, nil)
+	res, err := ConvertRepo(dir, "recipe[s]", "", "", nil)
+	if err != nil || len(res.Review) > 0 {
+		t.Fatalf("%v, review %+v", err, res.Review)
+	}
+	if got := strings.Count(string(res.HCL), `content = "v"`); got != 2 || !strings.Contains(string(res.HCL), `content = "changed"`) {
+		t.Errorf("want two reads of v and one of changed in\n%s", res.HCL)
+	}
+}
+
 // A hash read from a node and passed to a template is a Mash there, so
 // a symbol key reads it as its text does.
 func TestTemplateMashKey(t *testing.T) {
@@ -670,5 +687,43 @@ func TestPeerReadNotKept(t *testing.T) {
 	tm := &erbTmpl{c: c, vars: map[string]ruby.Value{}, pass: map[string]cty.Value{}}
 	if _, why := tm.Print("node['s']['v']", true); why != "reads node['s']['v'], which differs by node" {
 		t.Fatalf("%q", why)
+	}
+}
+
+// phCount counts as strings.Count does over the pieces joined, with
+// placeholders and their pieces across and inside the files, which it
+// doesn't join.
+func TestPhCount(t *testing.T) {
+	ph := phPrefix + "12X"
+	frags := []string{phPrefix, ph, ph[:3], ph[3:], ph[:len(ph)-1], "X", "2X", "12", "C", "C3XATTR", "a", "", "P1", ph + ph[:5]}
+	r := rand.New(rand.NewPCG(3, 4))
+	piece := func() string {
+		var b strings.Builder
+		for range r.IntN(6) {
+			b.WriteString(frags[r.IntN(len(frags))])
+		}
+		return b.String()
+	}
+	c := &conv{}
+	for range 20000 {
+		var text, tail []string
+		var files [][]byte
+		for range r.IntN(3) {
+			text = append(text, piece())
+		}
+		for range r.IntN(3) {
+			files = append(files, []byte(piece()))
+		}
+		for range r.IntN(3) {
+			tail = append(tail, piece())
+		}
+		all := strings.Join(text, "")
+		for _, f := range files {
+			all += string(f)
+		}
+		all += strings.Join(tail, "")
+		if got, want := c.phCount(ph, text, files, tail), strings.Count(all, ph); got != want {
+			t.Fatalf("%q %q %q: %d, want %d", text, files, tail, got, want)
+		}
 	}
 }
