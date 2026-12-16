@@ -42,6 +42,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"slices"
@@ -203,12 +204,15 @@ func skipped(f *elf.File, syms []elf.Symbol, skip uint64) ([][2]uint64, error) {
 	}
 	read := func(a, n uint64) ([]byte, error) {
 		for _, s := range f.Sections {
-			if loaded(s) && a >= s.Addr && a+n <= s.Addr+s.Size {
+			// Written without a+n, which wraps on a corrupt file list.
+			if loaded(s) && a >= s.Addr && n <= s.Size && a-s.Addr <= s.Size-n {
 				d, err := s.Data()
 				if err != nil {
 					return nil, err
 				}
-				return d[a-s.Addr : a-s.Addr+n], nil
+				if o := a - s.Addr; o <= uint64(len(d)) && n <= uint64(len(d))-o {
+					return d[o : o+n], nil
+				}
 			}
 		}
 		return nil, fmt.Errorf("%d bytes at %#x are not loaded", n, a)
@@ -223,7 +227,11 @@ func skipped(f *elf.File, syms []elf.Symbol, skip uint64) ([][2]uint64, error) {
 		return nil, err
 	}
 	// []struct{ name, data string; hash [16]byte }, as embed.FS lays it out.
-	files, err := read(le.Uint64(h), le.Uint64(h[8:])*48)
+	count := le.Uint64(h[8:])
+	if count > math.MaxUint64/48 {
+		return nil, fmt.Errorf("the embed file list claims %d files", count)
+	}
+	files, err := read(le.Uint64(h), count*48)
 	if err != nil {
 		return nil, err
 	}
