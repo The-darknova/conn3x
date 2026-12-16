@@ -413,6 +413,47 @@ func TestApplyDebRefreshesListsWhenDownloadIsGone(t *testing.T) {
 	}
 }
 
+// Each sign of a download the lists have outrun, alone, refreshes the lists
+// once and retries the install once. A retry that 404s again fails the step
+// with apt's error, and an unrelated failure runs no update.
+func TestApplyDebRetriesOnceWhenDownload404s(t *testing.T) {
+	const gone = "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.81 80]\n"
+	for _, tc := range []struct {
+		name, stderr string
+		fails        int
+		want         []string
+		wantErr      string
+	}{
+		{name: "404", stderr: gone, fails: 1, want: []string{" install ", " update", " install "}},
+		{name: "unable to fetch", stderr: "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n", fails: 1, want: []string{" install ", " update", " install "}},
+		{name: "404 after the refresh", stderr: gone, fails: 2, want: []string{" install ", " update", " install "}, wantErr: "404  Not Found"},
+		{name: "unrelated", stderr: "E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/u/ufw/ufw_0.36.2-6_all.deb  Connection failed\n", fails: 1, want: []string{" install "}, wantErr: "Connection failed"},
+	} {
+		installs := 0
+		h := &fnHost{fn: func(cmd string) ssh.Result {
+			if strings.Contains(cmd, " install ") {
+				if installs++; installs <= tc.fails {
+					return ssh.Result{ExitCode: 100, Stderr: []byte(tc.stderr)}
+				}
+			}
+			return ok("")
+		}}
+		err := Apply(ctx, h, Deb, Desired{Name: "ufw", State: Present})
+		if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+		}
+		if len(h.ran) != len(tc.want) {
+			t.Errorf("%s: ran %v, want %q", tc.name, h.ran, tc.want)
+			continue
+		}
+		for i, w := range tc.want {
+			if !strings.Contains(h.ran[i], w) {
+				t.Errorf("%s: command %d = %q, want %q", tc.name, i, h.ran[i], w)
+			}
+		}
+	}
+}
+
 // A first-boot apt-get update that replaces a Packages file while an install
 // runs leaves apt's cache naming versions it can no longer place.
 func TestApplyDebRefreshesListsWhenListsChangeDuringInstall(t *testing.T) {

@@ -708,6 +708,7 @@ func staleLists(err error) bool {
 	return strings.Contains(msg, "Unable to locate package") ||
 		strings.Contains(msg, "has no installation candidate") ||
 		strings.Contains(msg, "Unable to fetch some archives") ||
+		strings.Contains(msg, "Failed to fetch") && strings.Contains(msg, "404  Not Found") ||
 		strings.Contains(msg, "Can't find a source to download version") ||
 		// -t names a release whose lists haven't been fetched yet.
 		strings.Contains(msg, "such a release is not available in the sources")
