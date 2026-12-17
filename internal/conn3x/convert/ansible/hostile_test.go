@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+
+	"github.com/opentofu/opentofu/internal/conn3x/convert"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -338,6 +342,79 @@ func TestPlayKeywordsTheConverterDropsAreReported(t *testing.T) {
 	res := convertString(t, "- name: web\n  hosts: all\n  become: true\n  become_method: sudo\n  gather_facts: false\n  serial: 1\n  any_errors_fatal: true\n  tags: [web]\n  vars: {a: b}\n  tasks:\n    - name: p\n      ping:\n")
 	if len(res.Review) != 0 {
 		t.Fatalf("review %v", res.Review)
+	}
+}
+
+// A play's become_method: doas goes to the ssh block when it becomes
+// (#1961), and is unread when it doesn't, as in Ansible.
+func TestPlayBecomeMethodDoas(t *testing.T) {
+	res := convertString(t, "- hosts: all\n  become: true\n  become_method: doas\n  tasks:\n    - name: p\n      ping:\n")
+	if len(res.Review) != 0 || !regexp.MustCompile(`become_method +=  *"doas"`).MatchString(string(res.HCL)) {
+		t.Errorf("review %v\n%s", res.Review, res.HCL)
+	}
+	// Anywhere doas can't be sure of, the play stays for review.
+	for _, play := range []string{
+		"- hosts: all\n  become_method: doas\n  tasks:\n    - name: p\n      ping:\n",
+		"- hosts: all\n  become: '{{ b }}'\n  become_method: doas\n  tasks:\n    - name: p\n      ping:\n",
+		"- hosts: all\n  become: true\n  become_method: doas\n  vars: {ansible_become_method: sudo}\n  tasks:\n    - name: p\n      ping:\n",
+		"- hosts: s\n  connection: network_cli\n  become: true\n  become_method: doas\n  tasks:\n    - arista.eos.eos_config: {lines: ['ntp server 192.0.2.10']}\n",
+	} {
+		res := convertString(t, play)
+		if !slices.ContainsFunc(res.Review, func(i convert.Issue) bool { return strings.Contains(i.Reason, "sets become_method") }) || strings.Contains(string(res.HCL), `"doas"`) {
+			t.Errorf("%s: review %v\n%s", play, res.Review, res.HCL)
+		}
+	}
+}
+
+// A role's circuit would become with sudo, and the inventory's
+// ansible_become_method outranks the play's keyword, so both stay for
+// review.
+func TestPlayBecomeMethodDoasRolesAndInventory(t *testing.T) {
+	const play = "- hosts: web\n  become: true\n  become_method: doas\n  roles: [r]\n"
+	dir := writeRole(t, map[string]string{"roles/r/tasks/main.yml": "- copy: {dest: /tmp/t, content: x}\n", "p.yml": play})
+	res, err := ConvertWith(filepath.Join(dir, "p.yml"), Options{Roles: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Review, func(i convert.Issue) bool { return strings.Contains(i.Reason, "a role's circuit can't take yet") }) {
+		t.Errorf("roles: review %v\n%s", res.Review, shown(res))
+	}
+	dir = writeRole(t, map[string]string{"roles/r/tasks/main.yml": "- copy: {dest: /tmp/t, content: x}\n",
+		"p.yml": "- hosts: web\n  become: true\n  become_method: doas\n  tasks:\n    - ansible.legacy.include_role: {name: r}\n"})
+	if res, err = ConvertWith(filepath.Join(dir, "p.yml"), Options{Roles: true}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(shown(res), `"doas"`) || !slices.ContainsFunc(res.Review, func(i convert.Issue) bool { return strings.Contains(i.Reason, "sets become_method") }) {
+		t.Errorf("ansible.legacy.include_role: review %v\n%s", res.Review, shown(res))
+	}
+	for file, body := range map[string]string{"group_vars/all.yml": "ansible_become_method: sudo\n", "host_vars/h1.yml": "ansible_become_method: su\n", "ansible.cfg": "[privilege_escalation]\nbecome_method = sudo\n", "group_vars/all.yml ": "$ANSIBLE_VAULT;1.1;AES256\n00\n",
+		"group_vars/all.json": `{"ansible_become_method": "sudo"}`, "group_vars/all.yml  ": "\ufeff'ansible_become_method': sudo\n",
+		"group_vars/all.yml   ": `"ansible_become\u005fmethod": sudo` + "\n"} {
+		dir = writeRole(t, map[string]string{strings.TrimSpace(file): body,
+			"p.yml": "- hosts: all\n  become: true\n  become_method: doas\n  tasks:\n    - copy: {dest: /tmp/t, content: x}\n"})
+		res, err := Convert(filepath.Join(dir, "p.yml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(res.HCL), `"doas"`) || !slices.ContainsFunc(res.Review, func(i convert.Issue) bool { return strings.Contains(i.Reason, "sets become_method") }) {
+			t.Errorf("%s: review %v\n%s", file, res.Review, res.HCL)
+		}
+	}
+	dir = writeRole(t, map[string]string{
+		"hosts.ini": "[web]\nh1 ansible_host=10.0.0.1 ansible_become_method=sudo\n",
+		"p.yml":     "- hosts: web\n  become: true\n  become_method: doas\n  tasks:\n    - copy: {dest: /tmp/t, content: x}\n",
+	})
+	inv, err := ReadInventory(filepath.Join(dir, "hosts.ini"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err = ConvertWith(filepath.Join(dir, "p.yml"), Options{Inventory: inv}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Review, func(i convert.Issue) bool {
+		return strings.Contains(i.Reason, "the inventory sets ansible_become_method")
+	}) || strings.Contains(string(res.HCL), `"doas"`) {
+		t.Errorf("inventory: review %v\n%s", res.Review, res.HCL)
 	}
 }
 

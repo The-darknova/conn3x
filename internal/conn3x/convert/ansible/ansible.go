@@ -7,6 +7,7 @@
 package ansible
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"os"
@@ -339,6 +340,8 @@ func (c *converter) play(name, hosts string, p map[string]*yaml.Node, node *yaml
 				c.playIssue(cb, name, node, "sets vars_files, "+why+", so the steps below are written as if the play didn't set it")
 			}
 		case playKeys[k] || (k == "become_method" && scalar(p[k]) == "sudo"):
+		// doas is decided below, once the inventory is known (#1961).
+		case k == "become_method" && scalar(p[k]) == "doas":
 		case k == "<<":
 			c.playIssue(cb, name, node, "merges in keys with <<, which the converter doesn't read, so the steps below are written without whatever they set")
 		default:
@@ -370,6 +373,13 @@ func (c *converter) play(name, hosts string, p map[string]*yaml.Node, node *yaml
 	become := truthy(scalar(p["become"])) && (!network || onlyEOS)
 	if become {
 		ssh.SetAttributeValue("become", cty.True)
+	}
+	if scalar(p["become_method"]) == "doas" {
+		if why := c.doasWhy(p, group, become, network); why != "" {
+			c.playIssue(cb, name, node, "sets become_method"+why+", so the steps below are written as if the play didn't set it")
+		} else {
+			ssh.SetAttributeValue("become_method", cty.StringVal("doas"))
+		}
 	}
 
 	c.runAs = c.effectiveUser(p, group, become, ssh)
@@ -1340,6 +1350,89 @@ func (c *converter) taskUser(t map[string]*yaml.Node, mod string, args map[strin
 		return false, "sets become_user without become, so Ansible runs it as " + user + " only if " + where + " if it always should"
 	}
 	return true, ""
+}
+
+// doasWhy is why a play's become_method: doas can't go to its ssh block,
+// or "" when it can: the play itself becomes, isn't a network play, calls
+// no role whose circuit would become with sudo, and no ansible_become_method
+// in its vars or the inventory outranks the keyword.
+func (c *converter) doasWhy(p map[string]*yaml.Node, group *Group, become, network bool) string {
+	switch {
+	case network || !become:
+		return ", which the converter doesn't carry over"
+	case c.roleCalls && (p["roles"] != nil || callsRoles(p["tasks"]) || callsRoles(p["pre_tasks"]) || callsRoles(p["post_tasks"])):
+		return ": doas, which a role's circuit can't take yet"
+	}
+	for _, src := range append([]*yaml.Node{p["vars"]}, c.playFiles...) {
+		if mapping(src)["ansible_become_method"] != nil {
+			return ": doas, but ansible_become_method, which outranks it, is set too"
+		}
+	}
+	switch {
+	case group != nil && len(group.Values("ansible_become_method")) > 0:
+		return ": doas, but the inventory sets ansible_become_method, which outranks it"
+	case c.inv != nil && group == nil:
+		return ": doas, but its hosts aren't an inventory group, so the converter can't tell whether one of them sets ansible_become_method"
+	}
+	// The files beside the playbook, and its vars_files, may set it too,
+	// and one that can't be read may.
+	for _, name := range append([]string{"ansible.cfg", "group_vars", "host_vars"}, listOf(p["vars_files"])...) {
+		if strings.Contains(name, "{{") || !filepath.IsLocal(name) {
+			return ": doas, but vars_files names a file the converter can't read, which may set ansible_become_method"
+		}
+		// linksOut lasts the whole conversion, so this walk gets its own
+		// to see what it finds, and the rest are kept.
+		seen := c.linksOut
+		c.linksOut = nil
+		files := c.walkFiles(name)
+		out := len(c.linksOut) > 0
+		for k := range c.linksOut {
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			seen[k] = true
+		}
+		c.linksOut = seen
+		if out {
+			return ": doas, but " + name + " links out of the directory, so the converter can't read whether it sets ansible_become_method"
+		}
+		for _, f := range files {
+			src, err := c.readFile(f)
+			switch {
+			case err != nil, strings.HasPrefix(string(src), "$ANSIBLE_VAULT"):
+				return ": doas, but " + filepath.Base(f) + " can't be read, and may set ansible_become_method"
+			case bytes.Contains(src, []byte("become_method")), bytes.Contains(src, []byte(`\u`)), bytes.Contains(src, []byte(`\x`)), bytes.Contains(src, []byte(`\U`)):
+				// Any mention, quoted, in JSON or after a BOM, or an
+				// escape that could spell one: a review too many beats
+				// doas where Ansible would use sudo.
+				return ": doas, but " + filepath.Base(f) + " mentions become_method, so the converter can't tell which method Ansible would use"
+			}
+		}
+	}
+	return ""
+}
+
+// callsRoles reports whether tasks, or any block in them, include, import
+// or pull in other tasks, where a role may hide.
+func callsRoles(tasks *yaml.Node) bool {
+	if tasks == nil {
+		return false
+	}
+	for _, t := range tasks.Content {
+		m := mapping(t)
+		for k := range m {
+			switch strings.TrimPrefix(strings.TrimPrefix(k, "ansible.builtin."), "ansible.legacy.") {
+			case "include_role", "import_role", "include_tasks", "import_tasks", "include":
+				return true
+			}
+		}
+		for _, k := range []string{"block", "rescue", "always"} {
+			if callsRoles(m[k]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // keywords are task keys that are not the module.
