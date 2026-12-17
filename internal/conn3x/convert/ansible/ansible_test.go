@@ -1456,10 +1456,30 @@ func TestSecretAfterReference(t *testing.T) {
 			cases[`command: {cmd: "echo `+text+`", creates: /x}`] = true
 		}
 	}
+	// A space in a password the shell keeps in one word, after a
+	// reference, in a command too.
+	for _, text := range []string{
+		`echo \"url=postgres://app:{{ pre }}@hunter2 xyz@localhost/db\"`,
+		`echo 'url=postgres://app:{{ pre }}@hunter2 xyz@localhost/db'`,
+		`echo url=postgres://app:{{ pre }}@hunter2\\ xyz@localhost/db`,
+	} {
+		cases[`command: {cmd: "`+text+`", creates: /x}`] = true
+	}
+	// A secret in a filter's own arguments, which needs its spaces.
+	for _, expr := range []string{
+		"pre | regex_replace('x', 'Bearer abcdefghij')",
+		"pre | regex_replace('Bearer abcdefghij', 'x')",
+		"pre | regex_replace('x', '-----BEGIN RSA PRIVATE KEY-----')",
+		"pre | regex_replace('x', 'id AKIAIOSFODNN7EXAMPLE end')",
+		"lst | join(' Bearer abcdefghij ')",
+	} {
+		cases[`copy: {dest: /etc/a, content: "auth {{ `+expr+` }}\n"}`] = true
+		cases[`lineinfile: {path: /etc/a, line: "{{ `+expr+` }}"}`] = true
+	}
 	// In a command, a default is refused for how it splits, not as a secret.
 	cases[`copy: {dest: /etc/a, content: "Bearer {{ db_password }}\n"}`] = false
 	cases[`lineinfile: {path: /etc/a, line: "Bearer {{ db_password }}"}`] = false
-	defaults := "pre: abc\ndb_password: \"\"\npw: \"\"\nprefix: app\na: aaa\nb: bbb\nva: aaa\nvb: bbb\nuser: bob\n"
+	defaults := "lst: [a, b]\npre: abc\ndb_password: \"\"\npw: \"\"\nprefix: app\na: aaa\nb: bbb\nva: aaa\nvb: bbb\nuser: bob\n"
 	for task, review := range cases {
 		res, err := ConvertRole(writeRole(t, map[string]string{"tasks/main.yml": "- " + task + "\n", "defaults/main.yml": defaults}))
 		if err != nil {
