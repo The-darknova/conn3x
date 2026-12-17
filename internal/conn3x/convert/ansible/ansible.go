@@ -2472,25 +2472,94 @@ func (c *converter) issue(body *hclwrite.Body, name string, node *yaml.Node, rea
 		convert.Comment(body, "  Its contents are left out of this file because it uses YAML anchors or aliases, which could carry a secret past the redaction; see the playbook.")
 		return
 	}
-	out, _ := yaml.Marshal([]*yaml.Node{redacted(node)})
+	out, _ := yaml.Marshal([]*yaml.Node{redactedTask(node)})
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		convert.Comment(body, "  "+line)
 	}
 }
 
-// secretKey names arguments whose values are secrets, such as a password.
-// secretName matches such a name: one of these words as the whole name or
-// after an underscore. key alone isn't one, as authorized_key's is public;
-// redhat_subscription's activationkey is, as are licence and auth keys and
-// a pre-shared key.
-const secretName = `(?:\w*_)?(?:password|passwd|pwd|pass|passphrase|credential|credentials|secret|token|api_?key|private_key|access_key|secret_key|activation_?key|license_?key|auth_?key|psk)`
+// secretArgName says whether an argument's value is a secret, by its name:
+// convert.Secretish's names, read with - as _, and a few more that hold a
+// secret in Ansible's modules. key alone isn't one, as authorized_key's is
+// public and xattr's is an attribute's name.
+func secretArgName(k string) bool {
+	k = strings.ReplaceAll(k, "-", "_")
+	return !plainArg[strings.ToLower(k)] && (convert.Secretish(k) || secretArgWord.MatchString(k))
+}
 
-var secretKey = regexp.MustCompile(`(?i)^` + secretName + `$`)
+// secretArgValue says whether an argument is a secret: by its name, unless
+// its value is a plain YAML 1.1 bool, as validate_certs: false and
+// use_psk: true are, which holds none. A free-form value has no tag, and
+// may have lost its quotes, as password="yes" does, so it's never a bool.
+func secretArgValue(k string, v *yaml.Node) bool {
+	return secretArgName(k) && (v.Kind != yaml.ScalarNode || v.Style != 0 || v.Tag == "" || !yaml11Bool.MatchString(v.Value))
+}
+
+// plainArg names Ansible arguments convert.Secretish reads as secrets that
+// hold none: key alone, authorized_key's public key or xattr's name, a
+// certificate or its path, and a key's or an auth's kind, size or source.
+var plainArg = map[string]bool{"key": true, "ca_cert": true, "cacert": true, "client_cert": true,
+	"gpgkey": true, "key_id": true, "key_url": true, "key_type": true, "key_size": true,
+	"ssh_key_bits": true, "ssh_key_type": true, "ssh_key_comment": true,
+	"auth_method": true, "auth_source": true, "auth_type": true, "hash_behaviour": true, "pin_priority": true}
+
+// secretArgWord is a word convert.Secretish doesn't read as a secret: a
+// pre-shared key (psk), an SNMP community, a PIN, a keytab, an
+// Authorization header, a webhook's URL or a connection string.
+var secretArgWord = regexp.MustCompile(`(?i)(?:^|[^a-z])(?:communit(?:y|ies)|psks?|pins?|keytabs?|authorization|webhooks?|connection_?strings?)(?:[^a-z]|$)`)
 
 const secretLeftOut = "(secret left out; see the playbook)"
 
-// secretArg is a key=value token whose key is a secret's, in free-form text.
-var secretArg = regexp.MustCompile(`(?i)(\b` + secretName + `=)("[^"]*"|'[^']*'|\S*)`)
+// argName is a name in free-form text, with any leading dashes: a key of
+// key=value, or a command line's flag.
+var argName = regexp.MustCompile(`-{0,2}[A-Za-z][\w-]*`)
+
+// argValue is the value after a name: up to a space outside quotes, a
+// backslash escaping a double quote's character.
+var argValue = regexp.MustCompile(`^(?:[^\s"']|"(?:[^"\\]|\\.)*"|'[^']*')*`)
+
+// argSpace is the space between a flag and its value, a line's
+// continuation included.
+var argSpace = regexp.MustCompile(`^(?:[ \t]|\\\r?\n)+`)
+
+// hideSecretArgs replaces the value of each secret-named argument in
+// free-form text: password=x, password="a b", --db-password=x, and a flag's
+// value after a space, --activation-key x. A flag followed by another flag
+// has no value to hide.
+func hideSecretArgs(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range argName.FindAllStringIndex(s, -1) {
+		if m[0] < last {
+			continue
+		}
+		name, rest := s[m[0]:m[1]], s[m[1]:]
+		var v int
+		switch {
+		case strings.HasPrefix(rest, "="):
+			v = 1
+		case name[0] == '-' && argSpace.MatchString(rest):
+			v = len(argSpace.FindString(rest))
+			if strings.HasPrefix(rest[v:], "-") {
+				continue
+			}
+		default:
+			continue
+		}
+		start := m[1] + v
+		val := argValue.FindString(s[start:])
+		// A quote left open: the rest of the line may be the value.
+		if r := s[start+len(val):]; strings.HasPrefix(r, `"`) || strings.HasPrefix(r, "'") {
+			val += strings.SplitN(r, "\n", 2)[0]
+		}
+		if !secretArgName(strings.TrimLeft(name, "-")) || yaml11Bool.MatchString(val) {
+			continue
+		}
+		b.WriteString(s[last:start] + secretLeftOut)
+		last = start + len(val)
+	}
+	return b.String() + s[last:]
+}
 
 // hasAnchors reports whether a task uses YAML anchors or aliases anywhere.
 func hasAnchors(n *yaml.Node) bool {
@@ -2519,6 +2588,64 @@ func hideName(s string) string {
 	return s
 }
 
+// redactedTask is redacted for a task, a block of them, a role entry or a
+// play. A keyword's value is read as redacted reads any. Any other key is
+// a module or a role's parameter: one named like a secret, by the part
+// after its collection, is left out whole, args: with it, as a module such
+// as docker_secret takes its secret in data; one that is not, or that takes
+// a public key, as authorized_key does, has its arguments read one by one.
+func redactedTask(n *yaml.Node) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return redacted(n)
+	}
+	secretModule := false
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, e := n.Content[i].Value, n.Content[i+1]
+		if k == "action" || k == "local_action" {
+			// action: docker_secret name=x, or {module: docker_secret}.
+			if f := strings.Fields(e.Value); len(f) > 0 {
+				k = f[0]
+			} else if m := scalar(mapping(e)["module"]); m != "" {
+				k = m
+			}
+		} else if keywords[k] || strings.HasPrefix(k, "with_") {
+			continue
+		}
+		if m := k[strings.LastIndex(k, ".")+1:]; !publicKeyModule[m] && secretArgValue(m, e) {
+			secretModule = true
+		}
+	}
+	c := *n
+	c.Content = make([]*yaml.Node, len(n.Content))
+	for i, e := range n.Content {
+		k := n.Content[i-i%2].Value
+		m := k[strings.LastIndex(k, ".")+1:]
+		switch {
+		case i%2 == 0:
+			c.Content[i] = redacted(e)
+		case e.Kind == yaml.SequenceNode && (k == "block" || k == "rescue" || k == "always"):
+			l := *e
+			l.Content = make([]*yaml.Node, len(e.Content))
+			for j, t := range e.Content {
+				l.Content[j] = redactedTask(t)
+			}
+			c.Content[i] = &l
+		// A loop over a lookup named like a secret, such as with_password.
+		case strings.HasPrefix(k, "with_") && secretArgValue(k, e):
+			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut, Line: e.Line}
+		case secretModule && (k == "args" || k == "action" || k == "local_action" || !keywords[k] && !strings.HasPrefix(k, "with_") && !publicKeyModule[m] && secretArgValue(m, e)):
+			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut, Line: e.Line}
+		default:
+			c.Content[i] = redacted(e)
+		}
+	}
+	return &c
+}
+
+// publicKeyModule names modules whose name has key in it for a public key,
+// so their arguments are read one by one.
+var publicKeyModule = map[string]bool{"authorized_key": true, "apt_key": true, "rpm_key": true}
+
 // redacted copies a task for echoing, with every secret-named value, at any
 // depth, replaced by secretLeftOut.
 func redacted(n *yaml.Node) *yaml.Node {
@@ -2527,8 +2654,7 @@ func redacted(n *yaml.Node) *yaml.Node {
 	}
 	c := *n
 	if n.Kind == yaml.ScalarNode {
-		// Free-form arguments: password=x, password="a b", --db_password=x.
-		c.Value = secretArg.ReplaceAllString(n.Value, "${1}"+secretLeftOut)
+		c.Value = hideSecretArgs(n.Value)
 		// Text that looks like a secret goes whole: the rest of a match, such
 		// as a PEM body or a hash's digest, is the secret too.
 		if convert.LooksSecret(n.Value) {
@@ -2537,7 +2663,7 @@ func redacted(n *yaml.Node) *yaml.Node {
 	}
 	c.Content = make([]*yaml.Node, len(n.Content))
 	for i, e := range n.Content {
-		if n.Kind == yaml.MappingNode && i%2 == 1 && secretKey.MatchString(n.Content[i-1].Value) {
+		if n.Kind == yaml.MappingNode && i%2 == 1 && secretArgValue(n.Content[i-1].Value, e) {
 			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut, Line: e.Line}
 			continue
 		}
