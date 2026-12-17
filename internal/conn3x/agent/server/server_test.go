@@ -182,6 +182,22 @@ func TestKilledBySignalExits128PlusN(t *testing.T) {
 	}
 }
 
+func TestCommandPath(t *testing.T) {
+	for _, tc := range []struct{ step, want string }{
+		{"/opt/x/bin:/usr/bin:/bin", "/opt/x/bin:/usr/bin:/bin"},
+		{"", os.Getenv("PATH")}, // none passed in: the agent's own
+	} {
+		old := stepPath
+		stepPath = tc.step
+		a := serve(t)
+		a.send(t, &agentpb.Envelope{ID: 1, Exec: &agentpb.ExecRequest{Cmd: `printf %s "$PATH"`}})
+		if e := a.reply(t); e.Result == nil || string(e.Result.Stdout) != tc.want {
+			t.Errorf("stepPath %q: reply %+v, want PATH %q", tc.step, e, tc.want)
+		}
+		stepPath = old
+	}
+}
+
 func TestFileReadUnknownOwnerFallsBack(t *testing.T) {
 	names = func(uid, gid uint32) (string, string, error) { return "", "", errors.New("user: unknown userid 4242") }
 	t.Cleanup(func() { names = lookupNames })
