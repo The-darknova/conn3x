@@ -1426,10 +1426,32 @@ func TestSecretAfterReference(t *testing.T) {
 		"mysql --password={{ db_password }} dbname_long":             false,
 		"user={{ user }} password={{ db_password }} sslmode=require": false,
 		"Authorization: Bearer {{ pre }} realm_example":              false,
+		// A URL password that is only a reference is no secret.
+		"url=postgres://{{ user }}:{{ db_password }}@localhost/db": false,
+		"url=postgres://app:hunter2xyz@localhost/db":               true,
+		"url=postgres://app:{{ pre }}hunter2@localhost/db":         true,
+		"url=postgres://{{ user }}:hunter2xyz@localhost/db":        true,
+		"password=hun:{{ pre }}@":                                  true,
+		"url='postgres://{{ user }}:{{ db_password }}@localhost'":  false,
+		"url=postgres://app:{{ db_password }}@{{ user }}/db":       false,
 	} {
 		cases[`copy: {dest: /etc/a, content: "`+text+`\n"}`] = review
 		cases[`lineinfile: {path: /etc/a, line: "`+text+`"}`] = review
 		cases[`command: {cmd: "echo `+text+`", creates: /x}`] = review
+	}
+	// A parser splits user info at the last @, so a literal after the
+	// reference is part of the password. Content and line only: in a
+	// command the reference renders as ${replace(...)}, which the URL
+	// pattern doesn't read, on main too (#2051).
+	for _, text := range []string{
+		"url=postgres://{{ user }}:{{ pre }}@hunter2xyz@localhost/db",
+		"url=postgres://app:{{ pre }}@hunter2xyz:{{ pw }}@localhost/db",
+		"url=postgres://app:{{ pre }}@hun'ter2xyz@localhost/db",
+		"url='postgres://app:{{ pre }}@hunter2xyz'@localhost/db",
+		"url=postgres://app:{{ pre }}@hunter2 xyz@localhost/db",
+	} {
+		cases[`copy: {dest: /etc/a, content: "`+text+`\n"}`] = true
+		cases[`lineinfile: {path: /etc/a, line: "`+text+`"}`] = true
 	}
 	// In a command, a default is refused for how it splits, not as a secret.
 	cases[`copy: {dest: /etc/a, content: "Bearer {{ db_password }}\n"}`] = false
