@@ -58,6 +58,8 @@ step "report_user" {
 
 **Passwords.** Conn3x turns `password_wo` into a SCRAM-SHA-256 verifier on your machine, with a random salt and PostgreSQL's 4096 iterations, and sends only that. The plain text never reaches the host, so it can't turn up in the server's logs, in `pg_stat_activity` or in shell history. State keeps a keyed hash, `password_hmac`. The password is set when the role is made and again whenever the value you give changes. A password changed on the server doesn't show as drift. Passwords are printable ASCII only: the server normalizes other characters before checking them, and Conn3x doesn't, so a login could fail.
 
+**With `become` through sudo, check the host's sudoers.** If `log_input` or `log_stdin` is set for the account Conn3x logs in as, by a `Defaults` line or a `LOG_INPUT` tag, sudo records the standard input of every command it runs, so the password's SCRAM verifier, not the password itself, ends up in that I/O log. sudoers can set this per user, per command or per host, so Conn3x can't reliably tell from outside and doesn't check. Turn it off for that account, or log in as root. `doas` has no I/O logging, so it doesn't have this problem.
+
 **Grants.** Three maps give the role its privileges, and each is the whole list: a privilege the role has that the map doesn't list is revoked, and the plan's warning names it. Leave all three unset and Conn3x leaves the role's privileges alone.
 
 - **`database_grants`:** database privileges by database, from `CONNECT`, `CREATE` and `TEMPORARY`. A database that isn't listed loses the role's privileges on it.
