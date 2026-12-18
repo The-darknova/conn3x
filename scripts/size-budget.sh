@@ -62,7 +62,13 @@ converter_budget=3843000
 # 2,955 KB: room for zfs_dataset's refusal to be replaced and its other
 # review fixes, about 7 KB, and 5 KB to spare. The rest was 2,943 KB at
 # bf70e8b6 and 2,950 KB with them.
-rest_budget=2955000
+# 2,987 KB: room for realm_join (#1968), about 32 KB, and 5 KB to spare.
+# The rest was 2,950 KB on main at a41ead07 and 2,982 KB with it; the
+# converters stayed at 3,838 KB.
+# 2,992 KB: room for realm_join's checks that realmd answers and that no
+# other domain's keytab or configuration is there, about 5 KB, and 5 KB
+# to spare. The rest was 2,982 KB at a59b2b4a and 2,987 KB with them.
+rest_budget=2992000
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
