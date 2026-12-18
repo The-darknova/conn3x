@@ -4,9 +4,13 @@
 package ansible
 
 import (
+	"math/rand"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A task that goes to review is echoed into the circuit with its secret
@@ -246,5 +250,310 @@ func TestReviewEchoHidesSecretWithLoops(t *testing.T) {
 	res := convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: {a: 1}\n      with_items: [shown_item]\n")
 	if !strings.Contains(shown(res), "shown_item") {
 		t.Errorf("with_items hidden:\n%s", shown(res))
+	}
+}
+
+// Under -host-modules, a module named like a secret store is refused
+// whatever its arguments are called, by name and in every form, since its
+// secret has a plain name such as data (#2178). The reason names the
+// module, never a value.
+func TestHostModulesRefusesSecretModules(t *testing.T) {
+	for _, task := range []string{
+		"docker_secret: {name: x, data: SEKRETv1}",
+		"docker_secret: name=x data=SEKRETv1",
+		"community.docker.docker_secret: {name: x, data: SEKRETv1}",
+		"docker_secret:\n      args: {name: x, data: SEKRETv1}",
+		"docker_secret: yes\n      args: {name: x, data: SEKRETv1}",
+		"podman_secret: {name: x, data: SEKRETv1}",
+		"jenkins_credential: {id: x, text: SEKRETv1}",
+		"community.hashi_vault.hashivault_secret: {secret: x, data: {v: SEKRETv1}}",
+		"win_credential: {name: x, secret: SEKRETv1}",
+		"consul_token: {description: SEKRETv1}",
+		"github_token: {note: SEKRETv1}",
+	} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n")
+		mod := strings.TrimSuffix(strings.Fields(task)[0], ":")
+		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, mod) || strings.Contains(shown(res), "SEKRET") {
+			t.Errorf("%s: review %+v\n%s", task, res.Review, res.HCL)
+		}
+	}
+	// action: and local_action: never reach -host-modules.
+	for _, task := range []string{"action: docker_secret name=x data=SEKRETv1", "local_action: {module: docker_secret, data: SEKRETv1}"} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n")
+		if len(res.Review) != 1 || strings.Contains(shown(res), "SEKRET") {
+			t.Errorf("%s: review %+v\n%s", task, res.Review, res.HCL)
+		}
+	}
+}
+
+// A module named like a secret store with a bool for its value still takes
+// its secret through args:, and the echo leaves that out.
+func TestReviewEchoHidesBoolSecretModule(t *testing.T) {
+	for _, task := range []string{
+		"docker_secret: yes\n      args: {name: x, data: SEKRETv1}",
+		"community.docker.docker_secret: true\n      args: {name: x, data: SEKRETv1}",
+	} {
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ q }}\"\n")
+		if len(res.Review) == 0 || strings.Contains(shown(res), "SEKRET") {
+			t.Errorf("%s:\n%s", task, shown(res))
+		}
+	}
+}
+
+// A play echoed whole, such as an import_playbook that can't be read, has
+// its tasks read as tasks: a secret module's action is left out, and
+// authorized_key's public key stays.
+func TestReviewEchoHidesPlayTasks(t *testing.T) {
+	for _, k := range []string{"tasks", "pre_tasks", "post_tasks", "handlers"} {
+		res := convertString(t, "- import_playbook: nothere.yml\n  "+k+":\n    - action: docker_secret name=x data=SEKRETv1\n    - authorized_key: {user: bob, key: PUBLICvalue1}\n")
+		out := shown(res)
+		if len(res.Review) == 0 || strings.Contains(out, "SEKRET") || !strings.Contains(out, "PUBLICvalue1") {
+			t.Errorf("%s:\n%s", k, out)
+		}
+	}
+}
+
+// Under -host-modules, key, value, data and content are refused by their
+// value when it looks like a secret, and pass when it doesn't.
+func TestHostModulesPlainNamesBySecretValue(t *testing.T) {
+	for _, k := range []string{"key", "value", "data", "content"} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.consul_kv: {"+k+": 'ghp_SEKRETv1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}\n")
+		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "looks like a secret") || strings.Contains(shown(res), "SEKRET") {
+			t.Errorf("%s: review %+v\n%s", k, res.Review, res.HCL)
+		}
+	}
+	res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.consul_kv: {key: app/PLAINkey, value: PLAINvalue, data: PLAINdata}\n")
+	if len(res.Review) != 0 || !strings.Contains(string(res.HCL), "PLAINvalue") {
+		t.Errorf("review %+v\n%s", res.Review, res.HCL)
+	}
+}
+
+// More command-line forms of a secret flag hide its value (#2178).
+func TestReviewEchoHidesFlagForms(t *testing.T) {
+	for _, cmd := range []string{
+		"\"foo --password=\\\\\\nSEKRETv1 --org ACME\"",
+		"\"foo --password=\\\\\\n  SEKRETv1 --org ACME\"",
+		"\"foo --password\\nSEKRETv1 --org ACME\"",
+		"'foo --password a\\ SEKRETv1 --org ACME'",
+		"'foo --password $(echo a SEKRETv1) --org ACME'",
+		"'foo --password `echo a SEKRETv1` --org ACME'",
+		"'foo --password -- SEKRETv1 --org ACME'",
+		"'foo --bindpw=-SEKRETv1 --org ACME'",
+		"'foo --password \"-SEKRETv1\" --org ACME'",
+		"'foo ñ--password SEKRETv1 --org ACME'",
+		"'foo --key SEKRETv1 --org ACME'",
+		"'foo /password SEKRETv1 /org ACME'",
+		"'foo /bindpw:SEKRETv1 /org ACME'",
+		"'foo --password_ñ=SEKRETv1 --org ACME'",
+		"'foo --contraseña_password SEKRETv1 --org ACME'",
+	} {
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ q }}\"\n")
+		if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") || !strings.Contains(out, "ACME") {
+			t.Errorf("%s:\n%s", cmd, out)
+		}
+	}
+	// A path's last part isn't a flag, and key= stays a public key.
+	for _, cmd := range []string{"'cat /etc/password VISIBLE1 --org ACME'", "'foo key=VISIBLE1 --org ACME'"} {
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ q }}\"\n")
+		if out := shown(res); !strings.Contains(out, "VISIBLE1") {
+			t.Errorf("%s:\n%s", cmd, out)
+		}
+	}
+}
+
+// A secret-named flag with no value of its own, followed by another flag,
+// leaves that flag to be read: its value is hidden (#2192).
+func TestReviewEchoFlagWithoutValue(t *testing.T) {
+	cmds := []string{
+		"kubeadm join --discovery-token-unsafe-skip-ca-verification --token SEKRETv1 --org ACME",
+		"foo --no-password --token SEKRETv1 --org ACME",
+		"foo --ask-pass --token SEKRETv1 --org ACME",
+		"foo --password-stdin --password SEKRETv1 x --org ACME",
+		"foo --use-token --secret 'SEKRETv1' --org ACME",
+		"foo --skip-password\n  --api-key SEKRETv1 --org ACME",
+		"foo --ask-pass --token\tSEKRETv1 --org ACME",
+		"foo --ask-pass --token \\\n SEKRETv1 --org ACME",
+		"foo --password -- --token SEKRETv1 --org ACME",
+		"foo --pass --pass SEKRETv1 --org ACME",
+	}
+	for _, cmd := range cmds {
+		if out := hideSecretArgs(cmd); strings.Contains(out, "SEKRET") || !strings.Contains(out, "ACME") {
+			t.Errorf("%q => %q", cmd, out)
+		}
+	}
+	for _, mod := range []string{"shell", "command", "win_command", "raw"} {
+		for _, cmd := range cmds {
+			q := strconv.Quote(cmd)
+			res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+mod+": "+q+"\n      loop: \"{{ q }}\"\n")
+			if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") {
+				t.Errorf("%s %s:\n%s", mod, cmd, out)
+			}
+			res = convertString(t, "- import_playbook: nothere.yml\n  tasks:\n    - "+mod+": "+q+"\n")
+			if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") {
+				t.Errorf("play %s %s:\n%s", mod, cmd, out)
+			}
+		}
+	}
+}
+
+// hideSecretArgs takes linear time: 64 KB of names, each with a value that
+// runs to the end, is read well under a second.
+func TestHideSecretArgsLinear(t *testing.T) {
+	for _, unit := range []string{"a=", "a=\"", "ñ=", "a=\\\n", "a=\\ ", "-a \\ ", "-a ", "-a $(x ", "a=$(x ", "-a `x ", "/a:", "--a\n", "-a -- ",
+		"password=", "password=\"", "--password ", "--password -- ", "--pass\n", "/password:"} {
+		s := strings.Repeat(unit, (64<<10)/len(unit))
+		t0 := time.Now()
+		hideSecretArgs(s)
+		if d := time.Since(t0); d > 250*time.Millisecond {
+			t.Errorf("%q x %d: %v", unit, len(s)/len(unit), d)
+		}
+	}
+}
+
+// Under -host-modules, a module named like a key that holds a public key or
+// makes one on the host isn't refused for its name; a passphrase is still
+// refused by its own.
+func TestHostModulesPublicKeyModules(t *testing.T) {
+	for _, task := range []string{
+		"community.general.pacman_key: {id: ABC, url: 'https://example.com/k'}",
+		"community.general.java_cert: {cert_path: /x, keystore_path: /y}",
+		"community.general.github_deploy_key: {owner: o, repo: r, name: n, key: 'ssh-ed25519 AAAA'}",
+		"community.crypto.openssh_cert: {type: host, path: /x}",
+	} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n")
+		if len(res.Review) != 0 {
+			t.Errorf("%s: review %+v", task, res.Review)
+		}
+	}
+	for _, mod := range []string{"openssl_privatekey"} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+mod+": {path: /x, passphrase: SEKRETv1}\n")
+		if len(res.Review) != 1 || strings.Contains(shown(res), "SEKRET") {
+			t.Errorf("%s: review %+v\n%s", mod, res.Review, res.HCL)
+		}
+	}
+	res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      openssl_privatekey: {path: /x}\n")
+	if len(res.Review) != 0 {
+		t.Errorf("openssl_privatekey: review %+v\n%s", res.Review, res.HCL)
+	}
+}
+
+// openssl_privatekey_pipe takes the current private key as content, a
+// plain name, so it stays a secret module: hidden in the echo, refused
+// under -host-modules, in every form.
+func TestPrivateKeyPipeStaysSecret(t *testing.T) {
+	const key = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2Z0lCQURBTkJna3Fo"
+	for _, task := range []string{
+		"community.crypto.openssl_privatekey_pipe: {content: " + key + ", content_base64: true}",
+		"openssl_privatekey_pipe: {content: " + key + "}",
+		"openssl_privatekey_pipe: content=" + key,
+	} {
+		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n")
+		if len(res.Review) != 1 || strings.Contains(shown(res), key) {
+			t.Errorf("host-modules %s: review %+v\n%s", task, res.Review, shown(res))
+		}
+		res = convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ q }}\"\n")
+		if strings.Contains(shown(res), key) {
+			t.Errorf("echo %s:\n%s", task, shown(res))
+		}
+	}
+	if got := hideSecretArgs("x a\u00f1--password SEKRETv1"); strings.Contains(got, "SEKRET") {
+		t.Errorf("a\u00f1--password: %q", got)
+	}
+}
+
+// Names as main read them: a trailing dash belongs to the name, and a
+// non-ASCII letter never carries a name across a dash.
+func TestArgNameEdges(t *testing.T) {
+	for _, in := range []string{
+		"password-=SEKRETv1", "password--=SEKRETv1", "token-=SEKRETv1", "api-key-=SEKRETv1", "key-=SEKRETv1",
+		"--password- SEKRETv1", "--password-- SEKRETv1", "--token- SEKRETv1", "--key- SEKRETv1", "-password-file- SEKRETv1",
+		"x a\u00f1-password SEKRETv1", "x a\u00f1--password SEKRETv1", "--password_\u00f1=SEKRETv1",
+		"--contrase\u00f1a_password SEKRETv1", "--password-stdin --token SEKRETv1",
+		"x a\u00f1_password-=SEKRETv1",
+	} {
+		if got := hideSecretArgs(in); strings.Contains(got, "SEKRET") {
+			t.Errorf("%q: %q", in, got)
+		}
+	}
+	// A whole-word secret glued on after a non-ASCII letter is read as
+	// main read it, from the ASCII text after that letter.
+	for _, w := range []string{"auth", "bearer", "cookie", "session", "hash", "cert", "otp", "dsn", "jwt"} {
+		for _, pre := range []string{"a\u00f1", "a\u65e5", "a-\u00f1", "a_\u00f1"} {
+			in := "x " + pre + w + "=SEKRETv1"
+			if got := hideSecretArgs(in); strings.Contains(got, "SEKRET") {
+				t.Errorf("%q: %q", in, got)
+			}
+		}
+	}
+	if got := hideSecretArgs("--org ACME --password-stdin"); !strings.Contains(got, "ACME") {
+		t.Errorf("--org hidden: %q", got)
+	}
+}
+
+// mainHideSecretArgs is hideSecretArgs as #2176 shipped it, kept here as
+// the oracle: the echo must hide at least what it hid.
+func mainHideSecretArgs(s string) string {
+	name := regexp.MustCompile(`-{0,2}[A-Za-z][\w-]*`)
+	value := regexp.MustCompile(`^(?:[^\s"']|"(?:[^"\\]|\\.)*"|'[^']*')*`)
+	space := regexp.MustCompile(`^(?:[ \t]|\\\r?\n)+`)
+	var b strings.Builder
+	last := 0
+	for _, m := range name.FindAllStringIndex(s, -1) {
+		if m[0] < last {
+			continue
+		}
+		n, rest := s[m[0]:m[1]], s[m[1]:]
+		var v int
+		switch {
+		case strings.HasPrefix(rest, "="):
+			v = 1
+		case n[0] == '-' && space.MatchString(rest):
+			v = len(space.FindString(rest))
+			if strings.HasPrefix(rest[v:], "-") {
+				continue
+			}
+		default:
+			continue
+		}
+		start := m[1] + v
+		val := value.FindString(s[start:])
+		if r := s[start+len(val):]; strings.HasPrefix(r, `"`) || strings.HasPrefix(r, "'") {
+			val += strings.SplitN(r, "\n", 2)[0]
+		}
+		if !secretArgName(strings.TrimLeft(n, "-")) || yaml11Bool.MatchString(val) {
+			continue
+		}
+		b.WriteString(s[last:start] + secretLeftOut)
+		last = start + len(val)
+	}
+	return b.String() + s[last:]
+}
+
+// The echo never shows a value the #2176 reading hid, over random command
+// lines built from the pieces that broke it before.
+func TestHideSecretArgsCoversMain(t *testing.T) {
+	toks := []string{"a", "\u00f1", "\u65e5", "\u0301", "\u0663", "-", "-", "--", "_", "9", "/", ":", "=", " ", " ", "\n", "\\\n", "\\ ",
+		"\"", "'", "$(", ")", "x=", "auth", "password", "token", "key", "otp", "pin", "yes", "x", "SEKRETa", "SEKRETa"}
+	r := rand.New(rand.NewSource(7))
+	for i := 0; i < 300000; i++ {
+		var sb strings.Builder
+		for j, k := 0, 3+r.Intn(9); j < k; j++ {
+			sb.WriteString(toks[r.Intn(len(toks))])
+		}
+		in := sb.String()
+		if strings.Count(hideSecretArgs(in), "SEKRETa") > strings.Count(mainHideSecretArgs(in), "SEKRETa") {
+			t.Fatalf("%q: shows a value #2176 hid\n got %q\nmain %q", in, hideSecretArgs(in), mainHideSecretArgs(in))
+		}
+	}
+	for _, in := range []string{
+		"docker login --password-stdin\nOPTS=--password SEKRETv1",
+		"foo --ask-pass\nEXTRA=--token SEKRETv1 ./run",
+		"foo --ask-pass\n  x=--token SEKRETv1", "--password=\\\n--token SEKRETv1", "--password a\\ --token SEKRETv1",
+		"/password:--token SEKRETv1", "--key=--token SEKRETv1",
+		"a\u00f1_-password SEKRETv1", "a\u00f19--token SEKRETv1", "a\u00f19-auth SEKRETv1", "a\u00f1__--auth SEKRETv1",
+	} {
+		if got := hideSecretArgs(in); strings.Contains(got, "SEKRET") {
+			t.Errorf("%q: %q", in, got)
+		}
 	}
 }
