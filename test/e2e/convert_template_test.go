@@ -81,6 +81,12 @@ func TestConvertRoleTemplates(t *testing.T) {
 			}
 			extra.WriteString("  " + k + " = " + string(hclwrite.TokensForValue(v).Bytes()) + "\n")
 		}
+		// jinja_secret is a secret default, so the circuit leaves it out
+		// (#2177); a case that doesn't set it gets the role's own value,
+		// which Ansible rendered with.
+		if _, ok := cases[name]["jinja_secret"]; !ok {
+			extra.WriteString("  jinja_secret = \"s3cret\"\n")
+		}
 		w.write(vars{h.port, h.keyFile, h.knownHosts, extra.String()})
 		if !initDone {
 			w.mustConn3x("init", "-no-color")
@@ -111,7 +117,7 @@ func TestConvertRoleTemplates(t *testing.T) {
 		}
 	}
 	// A version Conn3x can't compare as LooseVersion does stops the plan.
-	w.write(vars{h.port, h.keyFile, h.knownHosts, `  jinja_version = "3.12b"` + "\n"})
+	w.write(vars{h.port, h.keyFile, h.knownHosts, `  jinja_version = "3.12b"` + "\n" + `  jinja_secret = "s3cret"` + "\n"})
 	if out, _ := w.conn3x("plan", "-no-color"); !strings.Contains(out, "jinja_version must be numbers") {
 		t.Fatalf("plan with jinja_version 3.12b:\n%s", out)
 	}
