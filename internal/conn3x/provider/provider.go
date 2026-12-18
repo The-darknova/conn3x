@@ -129,6 +129,7 @@ var resourceTypes = map[string]resourceType{
 	"conn3x_lvm_logical_volume":   storageTypes["conn3x_lvm_logical_volume"],
 	"conn3x_partition":            storageTypes["conn3x_partition"],
 	"conn3x_luks_device":          {luksDeviceSchema, validateLUKSDevice, planLUKSDevice, readLUKSDevice, applyLUKSDevice, upgradeWith(luksDeviceSchema)},
+	"conn3x_zfs_dataset":          {zfsDatasetSchema, validateZFSDataset, planZFSDataset, readZFSDataset, applyZFSDataset, upgradeWith(zfsDatasetSchema)},
 	"conn3x_wait_for":             {waitForSchema, validateWaitFor, planWaitFor, readWaitFor, applyWaitFor, upgradeWith(waitForSchema)},
 	"conn3x_reboot":               {rebootSchema, validateReboot, planReboot, readReboot, applyReboot, upgradeWith(rebootSchema)},
 	"conn3x_eos_config":           {eosConfigSchema, validateEOSConfig, planEOSConfig, eosConfigKind.read, applyEOSConfig, upgradeWith(eosConfigSchema)},
@@ -528,11 +529,16 @@ func (p *Provider) planStep(ctx context.Context, rt resourceType, req providers.
 	if isAction(req.TypeName) && !resp.Diagnostics.HasErrors() {
 		resp.PlannedState = p.planRuns(req.PriorState, req.Config, resp.PlannedState)
 	}
-	if anotherMachine(req.PriorState, resp.PlannedState) {
+	if anotherMachine(req.PriorState, resp.PlannedState) && !keepsIdentity[req.TypeName] {
 		resp.RequiresReplace = append(resp.RequiresReplace, cty.GetAttrPath("ssh").GetAttr("port"))
 	}
 	return resp
 }
+
+// keepsIdentity are the types that are never replaced, since the removal
+// half of a replacement can destroy data: a change to what the step is, or
+// which machine it's on, plans an update that its apply refuses.
+var keepsIdentity = map[string]bool{"conn3x_zfs_dataset": true}
 
 // isAction reports the types a circuit's handler lowers to.
 func isAction(typeName string) bool {
