@@ -37,7 +37,13 @@ converter_budget=3800000
 # 2,830 KB: room for kernel_args (#1962), about 91 KB. The rest was
 # 2,731 KB on main at f5e41b01 and 2,823 KB at a3b77d07, with it. The
 # converters were 3,790 KB there, up from 3,775 KB with #2201.
-rest_budget=2830000
+# 2,875 KB: room for luks_device (#1967), about 44 KB, and 5 KB to spare.
+# The rest was 2,825 KB on main at a219dbc9 and 2,869 KB with it. The
+# converters were 3,790 KB there and 3,795 KB with it.
+# 2,892 KB: room for luks_device's checks on its tools, key slots and
+# crypttab writes, about 18 KB, and 5 KB to spare. The rest was 2,869 KB
+# at 66c65051 and 2,887 KB with them; the converters stayed at 3,795 KB.
+rest_budget=2892000
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
