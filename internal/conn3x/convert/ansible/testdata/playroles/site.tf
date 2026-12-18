@@ -77,8 +77,8 @@ module "web_2" {
   #     include_role:
   #       name: web
   #     vars:
-  #       web_port: 9090
-  #       web_extra: x
+  #       web_port: (secret left out; see the playbook)
+  #       web_extra: (secret left out; see the playbook)
 
   web_port = 9090
 

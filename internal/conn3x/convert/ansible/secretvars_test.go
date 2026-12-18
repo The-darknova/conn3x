@@ -149,8 +149,12 @@ func TestSecretGraph(t *testing.T) {
 			"tasks/main.yml": "- include_tasks: a.yml\n  no_log: true\n", "tasks/a.yml": "- include_tasks: b.yml\n", "tasks/b.yml": line("code")},
 		"no_log dynamic include": {"defaults/main.yml": "code: ZZS1\nx: b\n",
 			"tasks/main.yml": "- include_tasks: \"{{ x }}.yml\"\n  no_log: true\n", "tasks/b.yml": line("code")},
-		"no_log include beside": {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": "- include_tasks: sub/a.yml\n  no_log: true\n",
-			"tasks/sub/a.yml": "- include_tasks: b.yml\n", "tasks/sub/b.yml": line("code"), "tasks/b.yml": line("other")},
+		// ansible-core runs tasks/b.yml for a nested include_tasks, and
+		// tasks/sub/b.yml for a nested import_tasks (#2200).
+		"no_log include from tasks": {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": "- include_tasks: sub/a.yml\n  no_log: true\n",
+			"tasks/sub/a.yml": "- include_tasks: b.yml\n", "tasks/b.yml": line("code"), "tasks/sub/b.yml": line("other")},
+		"no_log import beside": {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": "- include_tasks: sub/a.yml\n  no_log: true\n",
+			"tasks/sub/a.yml": "- import_tasks: b.yml\n", "tasks/sub/b.yml": line("code"), "tasks/b.yml": line("other")},
 		"include apply no_log": {"defaults/main.yml": "code: ZZS1\n",
 			"tasks/main.yml": "- include_tasks: {file: inc.yml, apply: {no_log: true}}\n", "tasks/inc.yml": line("code")},
 		"include args apply no_log": {"defaults/main.yml": "code: ZZS1\n",
@@ -232,14 +236,16 @@ func TestNoLogPlanRead(t *testing.T) {
 }
 
 // What no_log doesn't cover keeps its default: a when on a no_log task,
-// and a task that turns its block's no_log off (#2194).
+// a task that turns its block's no_log off (#2194), and what a no_log
+// template found in the role's own directory doesn't read (#2200).
 func TestNoLogKeeps(t *testing.T) {
 	for name, task := range map[string]string{
 		"when":         "- name: r\n  no_log: true\n  community.general.redhat_subscription: {activationkey: \"{{ code }}\", org_id: '1'}\n  when: flag == 'on'\n",
+		"template":     "- name: t\n  no_log: true\n  template: {src: t.j2, dest: /etc/x}\n",
 		"no_log false": "- no_log: true\n  block:\n    - name: l\n      no_log: false\n      lineinfile: {path: /etc/x, line: \"{{ flag }}\"}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			res, err := ConvertRole(writeRole(t, map[string]string{"defaults/main.yml": "code: a\nflag: \"on\"\n", "tasks/main.yml": task}))
+			res, err := ConvertRole(writeRole(t, map[string]string{"defaults/main.yml": "code: a\nflag: \"on\"\n", "tasks/main.yml": task, "t.j2": "{{ code }}\n"}))
 			if err != nil {
 				t.Fatal(err)
 			}

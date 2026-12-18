@@ -695,11 +695,8 @@ func (c *converter) module(call *roleCall, head *hclwrite.Body, playVars map[str
 		secretish := slices.Contains(r.withheld, k) || r.sensitive[k] || c.playSecrets[k] || secretNode(k, vals[k])
 		switch {
 		case why != "":
-			n := vals[k]
-			if secretish {
-				// Not echoed: a literal in it can be the secret.
-				n = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut, Line: n.Line}
-			}
+			// Not echoed: a literal in it can be the secret.
+			n := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut, Line: vals[k].Line}
 			c.issue(b, what, n, fmt.Sprintf("sets %s to %s, which the converter can't carry over yet", k, why))
 		case secretish && v != "":
 			// A secret: the module gets it from a root variable instead.
@@ -1054,4 +1051,41 @@ func (c *converter) early(file string, n *yaml.Node, call *roleCall) *roleCall {
 		return nil
 	}
 	return call
+}
+
+// leftOut is n with each value under it that keep refuses, by its key,
+// left out.
+func leftOut(n *yaml.Node, keep func(string, *yaml.Node) bool) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode && n.Kind != yaml.SequenceNode {
+		return n
+	}
+	c := *n
+	c.Content = slices.Clone(n.Content)
+	for i, e := range n.Content {
+		c.Content[i] = leftOut(e, keep)
+		if n.Kind == yaml.MappingNode && i%2 == 1 && !keep(n.Content[i-1].Value, e) {
+			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut}
+		}
+	}
+	return &c
+}
+
+// callsLeftOut is n with each role call under it, a roles: entry or an
+// include_role or import_role task, given only its keywords' values: the
+// role can read any other where no_log hides it. It follows no alias.
+func callsLeftOut(n *yaml.Node) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode && n.Kind != yaml.SequenceNode {
+		return n
+	}
+	if mod, _ := taskModule(mapping(n)); mapping(n)["role"] != nil || strings.HasSuffix(mod, "_role") {
+		return leftOut(n, func(k string, _ *yaml.Node) bool {
+			return keywords[k] || k == "role" || strings.HasSuffix(k, "_role") || strings.HasSuffix(k, "_from")
+		})
+	}
+	c := *n
+	c.Content = slices.Clone(n.Content)
+	for i, e := range n.Content {
+		c.Content[i] = callsLeftOut(e)
+	}
+	return &c
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -409,25 +410,101 @@ func (c *converter) play(name, hosts string, p map[string]*yaml.Node, node *yaml
 		c.otherUser = c.filesChangeUser(p, become)
 	}
 	vars := map[string]string{}
-	// The inventory's variables, group_vars and host_vars included, come
-	// below the play's own, as in Ansible. Only one every host in the play
-	// shares can become a value in a step; one that differs by host stays
-	// for review.
-	if group != nil {
-		for k, v := range group.CommonVars() {
-			vars[k] = hideSecret(k, v)
-		}
-	}
 	c.retypedVars = map[string]string{}
 	// A value that holds a play var's secret, by an anchor or Jinja, is one.
+	// Ties run through the inventory too, where an anchor reads as the
+	// same text, and through each of a vars_files list's alternatives.
 	c.playSecrets = map[string]bool{}
+	common, inv := map[string]string{}, &yaml.Node{Kind: yaml.MappingNode}
+	if group != nil {
+		common = group.CommonVars()
+	}
+	for k, v := range common {
+		inv.Content = append(inv.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: k}, &yaml.Node{Kind: yaml.ScalarNode, Value: v})
+	}
 	srcs := append([]*yaml.Node{p["vars"]}, c.playFiles...)
-	ties := tieSecrets(srcs...)
-	for _, src := range srcs {
+	all := append([]*yaml.Node{inv}, srcs...)
+	// And what the play's tasks set, by set_fact or vars, at any depth and
+	// in each file they include or import, read once.
+	var sets func(n *yaml.Node)
+	read := map[string]bool{}
+	sets = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == yaml.MappingNode {
+			all = append(all, setsOf(mapping(n))...)
+			mod, args := taskModule(mapping(n))
+			var doc yaml.Node
+			if f := path.Clean(firstOf(scalar(args["file"]), scalar(args["_raw"]))); (strings.HasSuffix(mod, "_tasks") || mod == "include") && filepath.IsLocal(f) && !read[f] {
+				read[f] = true
+				if b, err := c.scan(c.path(f)); err == nil && parse(b, &doc) == nil {
+					sets(&doc)
+				}
+			}
+		}
+		for _, e := range n.Content {
+			sets(e)
+		}
+	}
+	for _, k := range []string{"pre_tasks", "tasks", "post_tasks", "handlers"} {
+		sets(p[k])
+	}
+	unread := false
+	for _, e := range seq(p["vars_files"]) {
+		files := seq(e) // alternatives, or one file
+		if e.Kind == yaml.ScalarNode {
+			files = []*yaml.Node{e}
+		}
+		for _, f := range files {
+			if nodes, why := c.varsFiles(&yaml.Node{Kind: yaml.SequenceNode, Content: []*yaml.Node{f}}); why == "" {
+				all = append(all, nodes...)
+			} else if _, err := os.Lstat(c.path(f.Value)); err == nil || strings.Contains(f.Value, "{{") {
+				unread = true // one it can't read could tie anything
+			}
+		}
+	}
+	ties, same := tieSecrets(all...), map[string]string{}
+	for _, kv := range pairs(inv) {
+		if o, ok := same[kv[1].Value]; ok {
+			ties[o], ties[kv[0].Value] = append(ties[o], kv[0].Value), append(ties[kv[0].Value], o)
+		} else {
+			same[kv[1].Value] = kv[0].Value
+		}
+	}
+	for _, src := range all {
 		for _, kv := range pairs(src) {
 			if secretNode(kv[0].Value, kv[1]) {
 				markTied(kv[0].Value, ties, c.playSecrets)
 			}
+		}
+	}
+	if unread {
+		markTied("*", ties, c.playSecrets)
+	}
+	// So is one a no_log task reads, or any, for an include it can't read.
+	var tasks []taskFile
+	for _, k := range []string{"pre_tasks", "tasks", "post_tasks", "handlers"} {
+		tasks = append(tasks, taskFile{"\x00" + k, p[k]}) // no include names one
+	}
+	noLogReads(tasks, c.playNoLog, func(n string) {
+		if _, known := ties[n]; known { // "*" too, for a template
+			markTied(n, ties, c.playSecrets)
+		} else if n == "" && !c.playSecrets[n] {
+			c.playSecrets[n] = true
+			for x := range ties {
+				markTied(x, ties, c.playSecrets)
+			}
+		}
+	}, func(string) {}, func(string) (string, bool) { return "", false })
+	// The inventory's variables, group_vars and host_vars included, come
+	// below the play's own, as in Ansible. Only one every host in the play
+	// shares can become a value in a step; one that differs by host stays
+	// for review.
+	for k, v := range common {
+		vars[k] = hideSecret(k, v)
+		if c.playSecrets[k] && !convert.LooksSecret(v) {
+			vars[k] = secretMark
 		}
 	}
 	// A vars_files file's values beat the play's vars, a later file
@@ -2512,6 +2589,18 @@ func (c *converter) issue(body *hclwrite.Body, name string, node *yaml.Node, rea
 		convert.Comment(body, "  Its contents are left out of this file because it uses YAML anchors or aliases, which could carry a secret past the redaction; see the playbook.")
 		return
 	}
+	// Nor a value the role or the play holds a secret in, as a set_fact's
+	// can be; a free-form set_fact's text holds them all.
+	keep := func(k string, _ *yaml.Node) bool { return !c.playSecrets[k] && (c.role == nil || !c.role.secretVia[k]) }
+	if mod, args := taskModule(mapping(node)); mod == "set_fact" {
+		for x := range args {
+			if !keep(x, nil) {
+				keep = func(k string, _ *yaml.Node) bool { return keywords[k] }
+			}
+		}
+	}
+	node = leftOut(node, keep)
+	node = callsLeftOut(node)
 	out, _ := yaml.Marshal([]*yaml.Node{redactedTask(node)})
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 		convert.Comment(body, "  "+line)
