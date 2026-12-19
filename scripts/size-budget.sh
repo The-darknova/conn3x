@@ -55,7 +55,11 @@ set -euo pipefail
 # include_vars, a role run by another taking its callee's reads, and two
 # more built-name forms, about 6 KB, and 5 KB to spare. The converters
 # were 3,896 KB at 75598d33 and 3,902 KB with them.
-converter_budget=3907000
+# 3,921 KB: room for the fixes from #2220's second rescan: the play's
+# union of what its roles read, the first pass that reads them, and the
+# tighter tree read, about 14 KB, and 5 KB to spare. The converters were
+# 3,902 KB at da8e3ee2 and 3,916 KB with them.
+converter_budget=3921000
 # 2,740 KB: room for ssh_certificate (#1966), about 67 KB, and
 # tls_locally_signed_cert (#1965), about 40 KB. The rest was 2,623 KB on
 # main before either, 2,690 KB with ssh_certificate at 592731a9, and
@@ -129,7 +133,10 @@ converter_budget=3907000
 # check that each installed, and refusing cabinet sets and device names,
 # about 8 KB, and 5 KB to spare. The rest was 3,135 KB at 042c95c3 and
 # 3,143 KB with them; the converters stayed at 3,850 KB.
-rest_budget=3148000
+# 3,153 KB: the #2220 fixes from its second rescan put the rest at
+# 3,148 KB, from 3,147 KB at da8e3ee2, over its budget by under 1 KB;
+# 5 KB to spare.
+rest_budget=3153000
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
