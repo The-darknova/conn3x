@@ -59,6 +59,11 @@ type Config struct {
 	// stdin and stdout instead of a TCP socket, as OpenSSH's ProxyCommand,
 	// with %h, %p and %r expanded. It can't be combined with Jumps.
 	ProxyCommand []string
+	// Password, when set, returns the target's login password, which is
+	// read only when the server still asks for one after the keys, and
+	// sent at most once. Jump hosts never get it. Dial clears what it
+	// returns as soon as it has the copy x/crypto sends.
+	Password func() ([]byte, error)
 }
 
 // Jump is a host to connect through on the way to the target.
@@ -333,8 +338,15 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if len(cfg.ProxyCommand) > 0 && len(cfg.Jumps) > 0 {
 		return nil, errors.New("proxy_command and jump hosts can't be combined: each is a way to reach the host; use one")
 	}
+	if pw, ok := ctx.Value(passwordKey{}).([]byte); ok && cfg.Password == nil {
+		cfg.Password = func() ([]byte, error) { return slices.Clone(pw), nil }
+	}
 	login := &loginRecord{}
 	auth, agentConn, err := authMethod(cfg, login)
+	var noAgent agentError
+	if errors.As(err, &noAgent) && cfg.Password != nil {
+		auth, err = nil, nil // the password alone can log in to the target
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ssh %s: %w", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)), err)
 	}
@@ -343,6 +355,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		// after it signs.
 		defer agentConn.Close()
 	}
+	caller := ctx // a wait for another login's answer ends with it, not the timeout
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
@@ -381,6 +394,20 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 				return nil, fmt.Errorf("ssh %s: %w", addr, err)
 			}
 		}
+		var methods []gossh.AuthMethod
+		if hopAuth != nil {
+			methods = append(methods, hopAuth)
+		} else if i < len(cfg.Jumps) {
+			closeAll() // a jump host logs in with a key only
+			return nil, fmt.Errorf("ssh %s: %w", addr, noAgent)
+		}
+		// Only the target, the last hop, has a password: keys go first,
+		// and x/crypto checks the host key before any method is tried.
+		var pw *passwordLogin
+		if hop.Password != nil {
+			pw = &passwordLogin{ctx: caller, addr: addr, user: hop.User, get: hop.Password, wait: cfg.Timeout}
+			methods = append(methods, pw.methods()...)
+		}
 		release := func() {}
 		if i < len(cfg.Jumps) {
 			if release, err = startupSlot(ctx, addr); err != nil {
@@ -408,13 +435,22 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("ssh %s: %w", addr, err)
 		}
 		deadline, _ := ctx.Deadline()
-		_ = raw.SetDeadline(deadline)
+		hd := &handshakeDeadline{conn: raw}
+		hd.set(deadline)
+		if pw != nil {
+			pw.extend = func() { hd.set(time.Now().Add(cfg.Timeout)) }
+			pw.conn = &countingConn{Conn: raw}
+			raw = pw.conn
+		}
 		clientCfg := &gossh.ClientConfig{
 			User:              hop.User,
-			Auth:              []gossh.AuthMethod{hopAuth},
+			Auth:              methods,
 			HostKeyCallback:   hostKeyCallback,
 			HostKeyAlgorithms: algorithms,
 			Timeout:           cfg.Timeout,
+		}
+		if pw != nil {
+			clientCfg.AuthCallback = pw.after
 		}
 		if hop.LegacyAlgorithms {
 			clientCfg.Config = legacyConfig()
@@ -425,6 +461,16 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		}
 		conn, chans, reqs, err := gossh.NewClientConn(raw, addr, clientCfg)
 		release()
+		if hd.stop() { // the timer closed the connection
+			if err == nil {
+				conn.Close()
+				err = errors.New("the connection closed")
+			}
+			err = fmt.Errorf("%w: no login within %s (%v)", os.ErrDeadlineExceeded, cfg.Timeout, err)
+		}
+		if pw != nil {
+			err = pw.done(err)
+		}
 		if err != nil {
 			raw.Close()
 			if proxy != nil && proxy.Stderr() != "" {
@@ -441,6 +487,39 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	// The target authenticates last, so what signed last is its login key.
 	c.loginKey = login.get()
 	return c, nil
+}
+
+// handshakeDeadline ends a handshake at its deadline. A connection to a
+// host behind a jump host is an SSH channel, which takes no deadline, so
+// where SetDeadline fails the connection is closed from a timer instead;
+// otherwise a host that stalls mid-login would hold the dial for good.
+type handshakeDeadline struct {
+	conn  net.Conn
+	timer *time.Timer // set where conn takes no deadline
+	fired atomic.Bool
+}
+
+// set moves the deadline to at. Only the dialing goroutine calls it.
+func (d *handshakeDeadline) set(at time.Time) {
+	if d.conn.SetDeadline(at) == nil {
+		return
+	}
+	if d.timer == nil {
+		d.timer = time.AfterFunc(time.Until(at), func() {
+			d.fired.Store(true)
+			_ = d.conn.Close()
+		})
+		return
+	}
+	d.timer.Reset(time.Until(at))
+}
+
+// stop ends the timer and reports whether it had closed the connection.
+func (d *handshakeDeadline) stop() bool {
+	if d.timer != nil {
+		d.timer.Stop()
+	}
+	return d.fired.Load()
 }
 
 // maxJumpStartups is how many logins Conn3x has in progress through one

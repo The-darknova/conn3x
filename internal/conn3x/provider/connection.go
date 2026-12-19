@@ -108,6 +108,11 @@ func connectionBlock() *configschema.NestedBlock {
 					Optional:    true,
 					Description: "File holding the sudo password, when sudo needs one. The password itself never goes into configuration or state.",
 				},
+				"password_file": {
+					Type:        cty.String,
+					Optional:    true,
+					Description: "File holding the login password, for a host or device that takes no key. Keys are tried first; the file is read only if the host still asks for a password, which is then sent once per connection, by the password method or as the answer to one keyboard-interactive password prompt, and never to a jump host, which logs in with a key. Until a host has accepted a user's password, Conn3x sends it to one host at a time, and once a host answers that it's wrong, it isn't sent again in the run, to any host; which host that is depends on the order Conn3x reaches them. A host that hangs up after the password instead of answering, as one starting up or shutting down does, isn't taken to refuse it until that happens 3 times in a row, counted across all hosts until one accepts it. So a wrong password costs a shared TACACS+ or RADIUS account one failed login where devices answer, and at most 3 where they hang up. Once a host has accepted it, a refusal from another host stops only that host, and hosts with different local passwords need a password_file each; a host that accepted it is stopped only by 3 refusals in a row, and its hang-ups don't count, so a reboot step gets through a long /run/nologin window. Ubuntu's pam_nologin answers that the password is wrong during that window, so a host there with a long boot fails the reboot as refused after 3 polls: log in with a key to hosts you reboot. Outside Windows the file must be a regular file you own, not a symlink, with no group or other permissions (chmod 600); on Windows, restrict it with its ACL. It may hold at most 4096 bytes. The password itself never goes into configuration or state.",
+				},
 				"retry_attempts": {
 					Type:        cty.Number,
 					Optional:    true,
@@ -487,7 +492,7 @@ func dialPooled(ctx context.Context, conn cty.Value, maxWait time.Duration) (*ho
 		method = "" // the default, so both share one connection
 	}
 	useAgent, require := wantAgent(conn)
-	key := poolKey(cfg, useSudo, method, password, useAgent, require)
+	key := poolKey(cfg, useSudo, method, password, useAgent, require) + "\x00" + stringOr(optional(conn, "password_file"), "")
 
 	pool.Lock()
 	entry, ok := pool.conns[key]
@@ -718,7 +723,24 @@ func sshConfig(conn cty.Value) (ssh.Config, error) {
 		cfg.PrivateKey = key
 	}
 	cfg.Keys = currentProviderKeys()
+	if file := expandHome(stringOr(optional(conn, "password_file"), "")); file != "" {
+		cfg.Password = func() ([]byte, error) { return readPasswordFile(file) }
+	}
 	return cfg, nil
+}
+
+// readPasswordFile reads a login password from a file only you can read,
+// with one trailing line ending off, as become_password_file's is.
+func readPasswordFile(file string) ([]byte, error) {
+	raw, err := readSecretFile("password_file", file)
+	if err != nil {
+		return nil, err
+	}
+	pw := bytes.TrimRight(raw, "\r\n")
+	if len(pw) == 0 {
+		return nil, fmt.Errorf("password_file %s is empty", file)
+	}
+	return pw, nil
 }
 
 // proxyJumps resolves a ProxyJump value the way OpenSSH does: each hop's

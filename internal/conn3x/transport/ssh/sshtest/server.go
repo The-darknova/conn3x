@@ -61,6 +61,7 @@ type Server struct {
 	// remote that drops packets does.
 	forwardDelay time.Duration
 
+	conns      sync.Map // client address: its net.Conn, for Drop
 	accepts    atomic.Int64
 	forwards   atomic.Int64
 	rejections atomic.Int64
@@ -163,6 +164,15 @@ func (c *delayConn) Close() error {
 	return c.Conn.Close()
 }
 
+// Drop closes the connection from client without a word, as sshd does
+// when it takes a password and the account is refused next, while
+// /run/nologin exists. Call it from an auth callback with its RemoteAddr.
+func (s *Server) Drop(client net.Addr) {
+	if c, ok := s.conns.LoadAndDelete(client.String()); ok {
+		_ = c.(net.Conn).Close()
+	}
+}
+
 // Forwards is how many connections the server has forwarded as a jump host.
 func (s *Server) Forwards() int64 { return s.forwards.Load() }
 
@@ -220,6 +230,13 @@ func New(t testing.TB) *Server {
 // StartWith starts a server on addr with the given keys.
 func StartWith(t testing.TB, addr string, keys Keys) *Server {
 	t.Helper()
+	return StartAuth(t, addr, keys, nil)
+}
+
+// StartAuth is StartWith, with auth changing how the server lets clients
+// in, such as a password or keyboard-interactive callback, or no key.
+func StartAuth(t testing.TB, addr string, keys Keys, auth func(*gossh.ServerConfig)) *Server {
+	t.Helper()
 	cfg := &gossh.ServerConfig{
 		PublicKeyCallback: func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
 			if string(key.Marshal()) == string(keys.client.Marshal()) {
@@ -229,6 +246,9 @@ func StartWith(t testing.TB, addr string, keys Keys) *Server {
 		},
 	}
 	cfg.AddHostKey(keys.Host)
+	if auth != nil {
+		auth(cfg)
+	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -257,6 +277,7 @@ func StartWith(t testing.TB, addr string, keys Keys) *Server {
 			if d > 0 {
 				conn = newDelayConn(conn, d)
 			}
+			s.conns.Store(conn.RemoteAddr().String(), conn)
 			go s.serve(slowConn{conn, s}, cfg)
 		}
 	}()

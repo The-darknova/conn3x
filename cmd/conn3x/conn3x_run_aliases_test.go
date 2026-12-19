@@ -4,6 +4,12 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/zclconf/go-cty/cty"
@@ -71,6 +77,33 @@ func TestRunBecomePasswordFile(t *testing.T) {
 	}
 }
 
+// -password-file gives the login password where the inventory doesn't. An
+// inventory's own password, by any of the ssh plugin's names, wins, and
+// never reaches the ssh block: runBatch holds it in memory instead.
+func TestRunPasswordFile(t *testing.T) {
+	o := runOptions{passwordFile: "/run/secrets/login"}
+	if got := o.sshFor("web1", nil)["password_file"]; !got.RawEquals(cty.StringVal("/run/secrets/login")) {
+		t.Errorf("-password-file: %#v", got)
+	}
+	if got := (runOptions{}).sshFor("web1", map[string]string{"conn3x_ssh_password_file": "/c"})["password_file"]; !got.RawEquals(cty.StringVal("/c")) {
+		t.Errorf("a circuit's password_file: %#v", got)
+	}
+	for _, name := range []string{"ansible_password", "ansible_ssh_pass", "ansible_ssh_password"} {
+		vars := map[string]string{name: "Inline-Secret"}
+		if got := inventoryPassword(vars); got != "Inline-Secret" {
+			t.Errorf("%s: inventoryPassword = %q", name, got)
+		}
+		for k, v := range o.sshFor("web1", vars) {
+			if k == "password_file" || strings.Contains(v.GoString(), "Inline-Secret") {
+				t.Errorf("%s: the ssh block has %s = %#v", name, k, v)
+			}
+		}
+	}
+	if got := runFlagHint("k"); !strings.Contains(got, "-password-file") {
+		t.Errorf("-k hint: %q", got)
+	}
+}
+
 // run gives up on a host that isn't answering after Ansible's 10 seconds,
 // not the ssh block's 3 minutes (#1639). ansible_ssh_timeout beats -timeout,
 // as the ssh plugin's vars beat its --timeout; under -circuits the
@@ -107,5 +140,48 @@ func TestRunSSHTimeout(t *testing.T) {
 	}
 	if got := runFlagHint("T"); got != "conn3x run spells Ansible's -T as -timeout." {
 		t.Errorf("hint for -T: %q", got)
+	}
+}
+
+// A task's host.vars leave out the login password, by every name, so no
+// step can template it into a command, a file or its output.
+func TestRunTaskHidesLoginPassword(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range loginPasswordVars {
+		inv := filepath.Join(dir, name+".ini")
+		task := filepath.Join(dir, name+".task.hcl")
+		if err := os.WriteFile(inv, []byte("[web]\nweb1 ansible_connection=local other=seen "+name+"=Canary-Pw\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		body := "task \"t\" {\n  step \"s\" {\n    command {\n      command = \"echo ${host.vars.other} ${host.vars." + name + "}\"\n    }\n  }\n}\n"
+		if err := os.WriteFile(task, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		code := runRun(context.Background(), runOptions{inventory: inv, pattern: "all", task: task, forks: 1}, &out, &errOut)
+		if code == 0 || strings.Contains(out.String()+errOut.String(), "Canary-Pw") || !strings.Contains(out.String()+errOut.String(), name) {
+			t.Errorf("%s: exit %d, %q, %q", name, code, out.String(), errOut.String())
+		}
+	}
+}
+
+// A -password-file others can read is refused before any host runs, and
+// the error names the flag.
+func TestRunPasswordFileChecked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows keeps a file's readers in its ACL, which Conn3x doesn't check")
+	}
+	f := filepath.Join(t.TempDir(), "login.txt")
+	if err := os.WriteFile(f, []byte("pw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRunFlags(runOptions{forks: 1, passwordFile: f}); err == nil || !strings.HasPrefix(err.Error(), "-password-file "+f) || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("a 0644 -password-file: %v", err)
+	}
+	if err := os.Chmod(f, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRunFlags(runOptions{forks: 1, passwordFile: f}); err != nil {
+		t.Fatalf("a 0600 -password-file: %v", err)
 	}
 }
