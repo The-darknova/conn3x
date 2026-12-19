@@ -395,3 +395,161 @@ circuit "win" {
 		t.Errorf("plan after the reboot: exit %d\n%s", code, out)
 	}
 }
+
+// 7-Zip 26.06's EXE installer, from 7-zip.org. Its installer makes the
+// Uninstall key 7-Zip, with a QuietUninstallString of Uninstall.exe /S, and
+// that uninstaller copies itself to a temp folder, starts the copy and exits.
+const (
+	sevenZipEXEURL = "https://www.7-zip.org/a/7z2606-x64.exe"
+	sevenZipEXESum = "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec"
+	sevenZipEXEKey = "7-Zip"
+)
+
+// TestPackageEXEFlow installs 7-Zip's EXE build silently through the binary,
+// checks the next plan is empty, and removes it with state = "absent". Before
+// that, a wrong SHA-256 must keep the file from ever running. Every phase is
+// logged and bounded well inside the job's limit, so a hang shows where it
+// stopped: the whole test has 25 minutes, each module call 4 and each step 5.
+func TestPackageEXEFlow(t *testing.T) {
+	f := newFlow(t)
+	c := connect(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
+	defer cancel()
+	const call = 4 * time.Minute
+	phase := func(what string) {
+		t.Helper()
+		if ctx.Err() != nil {
+			t.Fatalf("out of time before %s", what)
+		}
+		t.Logf("%s: %s", time.Now().UTC().Format("15:04:05"), what)
+	}
+	// What is running from 7-Zip, Conn3x's staging or a temp folder, for a
+	// failure to show what an installer left behind.
+	procs := func() string {
+		res, err := ps.User(context.Background(), c, `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '7z|Uninst|Conn3x\\packages' } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }`, nil, time.Minute)
+		if err != nil {
+			return err.Error()
+		}
+		return res.Text
+	}
+	// Its own folder, with no space, which 7-Zip's /D= can't take quoted.
+	dir := `C:\c3x7z` + suffix()
+	exists := func(p string) bool {
+		t.Helper()
+		return strings.TrimSpace(run(t, c, `param($A) Test-Path -LiteralPath $A.p`, map[string]any{"p": p}).Text) == "True"
+	}
+	remove := windows.Package{ProductCode: sevenZipEXEKey, Type: "exe", Absent: true}
+	t.Cleanup(func() {
+		_, _ = windows.ApplyPackage(context.Background(), c, remove, 3*time.Minute)
+		_, _ = ps.User(context.Background(), c, `param($A) if ([IO.Directory]::Exists($A.d)) { [IO.Directory]::Delete($A.d, $true) }`, map[string]any{"d": dir}, time.Minute)
+	})
+	// Registered last, so it runs first: before the clean-up changes what runs.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("processes at the failure:\n%s", procs())
+		}
+	})
+	// The runner image may come with 7-Zip, under the same key; it goes first,
+	// through the same removal.
+	phase("removing any 7-Zip the image has")
+	if _, err := windows.ApplyPackage(ctx, c, remove, call); err != nil {
+		t.Fatalf("removing the image's 7-Zip: %v", err)
+	}
+	if ok, err := windows.PackageInstalled(ctx, c, sevenZipEXEKey); err != nil || ok {
+		t.Fatalf("7-Zip before the test: %v, %v", ok, err)
+	}
+
+	// A wrong SHA-256: had the file run, /S would have installed it into dir.
+	phase("a wrong SHA-256")
+	wrong := windows.Package{ProductCode: sevenZipEXEKey, URL: sevenZipEXEURL, SHA256: "f" + sevenZipEXESum[1:], Arguments: []string{"/S", "/D=" + dir}}
+	if _, err := windows.ApplyPackage(ctx, c, wrong, call); err == nil || !strings.Contains(err.Error(), "nothing was installed") {
+		t.Fatalf("wrong SHA-256: %v", err)
+	}
+	if ok, _ := windows.PackageInstalled(ctx, c, sevenZipEXEKey); ok || exists(dir) {
+		t.Fatalf("a file with the wrong SHA-256 ran: listed %v, %s there %v", ok, dir, exists(dir))
+	}
+	if got := strings.TrimSpace(run(t, c, `@(Get-ChildItem -LiteralPath (Join-Path $env:ProgramData 'Conn3x\packages') -Force).Count`, nil).Text); got != "0" {
+		t.Errorf("%s files left in the staging folder", got)
+	}
+
+	// Installed silently, then in sync.
+	f.write(fmt.Sprintf(`step "seven_zip" {
+    windows_package {
+      product_code = %q
+      url          = %q
+      sha256       = %q
+      arguments    = ["/S", %q]
+      timeout      = "5m"
+    }
+  }`, sevenZipEXEKey, sevenZipEXEURL, sevenZipEXESum, "/D="+dir))
+	phase("init")
+	f.expect(0, "init")
+	phase("plan the install")
+	f.expect(2, "plan", "-detailed-exitcode")
+	phase("apply the install")
+	f.expect(0, "apply", "-auto-approve")
+	phase("plan again")
+	if out := f.expect(0, "plan", "-detailed-exitcode"); !strings.Contains(out, "No changes.") {
+		t.Errorf("second plan:\n%s", out)
+	}
+	if ok, _ := windows.PackageInstalled(ctx, c, sevenZipEXEKey); !ok || !exists(dir+`\7z.exe`) {
+		t.Fatalf("after the install: listed %v, 7z.exe there %v", ok, exists(dir+`\7z.exe`))
+	}
+	// The installer's own folder in packages went with it.
+	if got := strings.TrimSpace(run(t, c, `@(Get-ChildItem -LiteralPath (Join-Path $env:ProgramData 'Conn3x\packages') -Force).Count`, nil).Text); got != "0" {
+		t.Errorf("%s entries left in the staging folder after the install", got)
+	}
+
+	// Removed with the key's QuietUninstallString, then in sync.
+	f.write(fmt.Sprintf(`step "seven_zip" {
+    windows_package {
+      product_code = %q
+      type         = "exe"
+      state        = "absent"
+      timeout      = "5m"
+    }
+  }`, sevenZipEXEKey))
+	phase("plan the removal")
+	f.expect(2, "plan", "-detailed-exitcode")
+	phase("apply the removal")
+	f.expect(0, "apply", "-auto-approve")
+	phase("plan after the removal")
+	if out := f.expect(0, "plan", "-detailed-exitcode"); !strings.Contains(out, "No changes.") {
+		t.Errorf("plan after the removal:\n%s", out)
+	}
+	if ok, _ := windows.PackageInstalled(ctx, c, sevenZipEXEKey); ok || exists(dir+`\7z.exe`) {
+		t.Errorf("after the removal: listed %v, 7z.exe there %v", ok, exists(dir+`\7z.exe`))
+	}
+	phase("done")
+}
+
+// TestPackageEXETimeout runs an "installer" that never finishes, cmd.exe
+// running ping, with a short timeout. The step fails at its deadline with
+// its own message, and the job stops cmd.exe and the ping it started too.
+func TestPackageEXETimeout(t *testing.T) {
+	c := connect(t)
+	dir := tempDir(t, c)
+	src := dir + `\hang.exe`
+	sum := strings.TrimSpace(run(t, c, `param($A) Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $A.p; (Get-FileHash -LiteralPath $A.p -Algorithm SHA256).Hash.ToLowerInvariant()`, map[string]any{"p": src}).Text)
+	pings := func() string {
+		t.Helper()
+		return strings.TrimSpace(run(t, c, `@(Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -match '-n 601 ' }).Count`, nil).Text)
+	}
+	t.Cleanup(func() {
+		_, _ = ps.User(context.Background(), c, `Get-CimInstance Win32_Process -Filter "Name = 'PING.EXE'" | Where-Object { $_.CommandLine -match '-n 601 ' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`, nil, time.Minute)
+	})
+	p := windows.Package{ProductCode: "Conn3xHang" + suffix(), Source: src, SHA256: sum, Arguments: []string{"/c", "ping -n 601 127.0.0.1"}}
+	start := time.Now()
+	_, err := windows.ApplyPackage(context.Background(), c, p, 40*time.Second)
+	t.Logf("failed after %s: %v", time.Since(start).Round(time.Second), err)
+	if err == nil || !strings.Contains(err.Error(), "still running at the step's timeout") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := pings(); n != "0" {
+		t.Errorf("%s pings the installer started are still running", n)
+	}
+	// With no time left, nothing starts.
+	if _, err := windows.ApplyPackage(context.Background(), c, p, 10*time.Second); err == nil || !strings.Contains(err.Error(), "no time was left") {
+		t.Errorf("a 10s timeout: %v", err)
+	}
+}
