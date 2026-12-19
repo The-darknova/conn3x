@@ -70,7 +70,9 @@ set -euo pipefail
 # 3,973 KB: the fifth rescan's fixes (the same graph under -role, linked
 # main files, include_vars name:) brought them to 3,968 KB; 5 KB to
 # spare.
-converter_budget=3973000
+# 3,979 KB: the allow-list for a Jinja include name in a role brought
+# them to 3,974 KB, from 3,972 KB at d076d479; 5 KB to spare.
+converter_budget=3979000
 # 2,740 KB: room for ssh_certificate (#1966), about 67 KB, and
 # tls_locally_signed_cert (#1965), about 40 KB. The rest was 2,623 KB on
 # main before either, 2,690 KB with ssh_certificate at 592731a9, and
