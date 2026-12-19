@@ -59,7 +59,11 @@ set -euo pipefail
 # union of what its roles read, the first pass that reads them, and the
 # tighter tree read, about 14 KB, and 5 KB to spare. The converters were
 # 3,902 KB at da8e3ee2 and 3,916 KB with them.
-converter_budget=3921000
+# 3,934 KB: room for the fixes from #2220's third rescan: one tie graph
+# of names for the whole conversion, read in a first pass, and the
+# tighter fileglob and Jinja name matching, about 13 KB, and 5 KB to
+# spare. The converters were 3,916 KB at 32a89847 and 3,929 KB with them.
+converter_budget=3934000
 # 2,740 KB: room for ssh_certificate (#1966), about 67 KB, and
 # tls_locally_signed_cert (#1965), about 40 KB. The rest was 2,623 KB on
 # main before either, 2,690 KB with ssh_certificate at 592731a9, and
