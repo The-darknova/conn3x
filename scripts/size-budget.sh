@@ -67,7 +67,10 @@ set -euo pipefail
 # seeds and edges from each task's shape, the role defaults/ walk and
 # the group_vars/ and host_vars/ read, about 37 KB, and 5 KB to spare.
 # The converters were 3,929 KB at 27752e4f and 3,966 KB with them.
-converter_budget=3971000
+# 3,973 KB: the fifth rescan's fixes (the same graph under -role, linked
+# main files, include_vars name:) brought them to 3,968 KB; 5 KB to
+# spare.
+converter_budget=3973000
 # 2,740 KB: room for ssh_certificate (#1966), about 67 KB, and
 # tls_locally_signed_cert (#1965), about 40 KB. The rest was 2,623 KB on
 # main before either, 2,690 KB with ssh_certificate at 592731a9, and
@@ -144,7 +147,9 @@ converter_budget=3971000
 # 3,153 KB: the #2220 fixes from its second rescan put the rest at
 # 3,148 KB, from 3,147 KB at da8e3ee2, over its budget by under 1 KB;
 # 5 KB to spare.
-rest_budget=3153000
+# 3,158 KB: the rest reached 3,153 KB with the fifth rescan's fixes, at
+# its budget; 5 KB to spare.
+rest_budget=3158000
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
