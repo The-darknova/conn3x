@@ -70,12 +70,61 @@ func TestSysctlNameChangeReplaces(t *testing.T) {
 
 func TestSystemValidate(t *testing.T) {
 	for rt, cfg := range map[string]map[string]cty.Value{
-		"conn3x_sysctl":   {"name": cty.StringVal("ip_forward"), "value": cty.StringVal("1")},
-		"conn3x_hostname": {"name": cty.StringVal("web_1")},
-		"conn3x_timezone": {"name": cty.StringVal("../etc/shadow")},
+		"conn3x_sysctl":     {"name": cty.StringVal("ip_forward"), "value": cty.StringVal("1")},
+		"conn3x_hostname":   {"name": cty.StringVal("web_1")},
+		"conn3x_timezone":   {"name": cty.StringVal("../etc/shadow")},
+		"conn3x_locale_gen": {"name": cty.StringVal("de_DE;rm")},
 	} {
 		if diags := resourceTypes[rt].validate(objFor(resourceTypes[rt].schema(), cfg)); !diags.HasErrors() {
 			t.Errorf("%s accepted %v", rt, cfg)
 		}
+	}
+	// locale_gen also rejects invalid state and on_remove values.
+	for _, cfg := range []map[string]cty.Value{
+		{"name": cty.StringVal("de_DE.UTF-8"), "state": cty.StringVal("latest")},
+		{"name": cty.StringVal("de_DE.UTF-8"), "on_remove": cty.StringVal("purge")},
+	} {
+		if diags := validateLocaleGen(objFor(localeGenSchema(), cfg)); !diags.HasErrors() {
+			t.Errorf("conn3x_locale_gen accepted %v", cfg)
+		}
+	}
+	for _, cfg := range []map[string]cty.Value{
+		{"name": cty.StringVal("de_DE.UTF-8")},
+		{"name": cty.StringVal("de_DE.UTF-8"), "state": cty.StringVal("present")},
+		{"name": cty.StringVal("de_DE.UTF-8"), "state": cty.StringVal("absent"), "on_remove": cty.StringVal("delete")},
+	} {
+		if diags := validateLocaleGen(objFor(localeGenSchema(), cfg)); diags.HasErrors() {
+			t.Errorf("conn3x_locale_gen rejected %v: %v", cfg, diags.Err())
+		}
+	}
+}
+
+func TestLocaleGenPlan(t *testing.T) {
+	schema := localeGenSchema()
+	prior := objFor(schema, map[string]cty.Value{
+		"id": cty.StringVal("203.0.113.10:locale_gen:de_DE.UTF-8"), "name": cty.StringVal("de_DE.UTF-8"),
+		"state": cty.StringVal("present"), "on_remove": cty.StringVal("forget"), "in_sync": cty.True,
+	})
+
+	// Changing name replaces.
+	renamed := objFor(schema, map[string]cty.Value{"name": cty.StringVal("fr_FR.UTF-8"), "state": cty.StringVal("present")})
+	if resp := planLocaleGen(providers.PlanResourceChangeRequest{PriorState: prior, ProposedNewState: renamed, Config: renamed}); len(resp.RequiresReplace) != 1 {
+		t.Fatalf("name change RequiresReplace = %v, want 1", resp.RequiresReplace)
+	}
+
+	// Changing state updates in place.
+	absent := objFor(schema, map[string]cty.Value{"name": cty.StringVal("de_DE.UTF-8"), "state": cty.StringVal("absent")})
+	resp := planLocaleGen(providers.PlanResourceChangeRequest{PriorState: prior, ProposedNewState: absent, Config: absent})
+	if len(resp.RequiresReplace) != 0 {
+		t.Fatalf("state change RequiresReplace = %v, want 0", resp.RequiresReplace)
+	}
+	if resp.PlannedState.GetAttr("in_sync").IsKnown() {
+		t.Fatal("state change must plan an update (unknown in_sync)")
+	}
+
+	// Unchanged and in sync plans nothing.
+	same := planLocaleGen(providers.PlanResourceChangeRequest{PriorState: prior, ProposedNewState: prior, Config: prior})
+	if !same.PlannedState.GetAttr("in_sync").RawEquals(cty.True) {
+		t.Fatal("unchanged and in sync must plan nothing")
 	}
 }

@@ -210,48 +210,265 @@ func langFrom(conf string) string {
 	return ""
 }
 
+// LocaleGen is one locale generated on the host without changing LANG.
+type LocaleGen struct {
+	Name   string
+	Absent bool
+}
+
+// Validate checks a LocaleGen before anything runs on the host.
+func (g LocaleGen) Validate() error {
+	return ValidateLocale(g.Name)
+}
+
+// LocaleListHas reports whether output from locale -a lists name, comparing
+// encodings the way locale -a spells them (for example de_DE.utf8 matches
+// de_DE.UTF-8).
+func LocaleListHas(output, name string) bool {
+	want := NormalizeLocale(name)
+	for _, line := range strings.Split(output, "\n") {
+		if line = strings.TrimSpace(line); line != "" && NormalizeLocale(line) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadLocaleGen reports whether locale -a lists name on the host.
+func ReadLocaleGen(ctx context.Context, r modules.Runner, name string) (bool, error) {
+	if err := ValidateLocale(name); err != nil {
+		return false, err
+	}
+	res, err := r.Run(ctx, "locale -a", nil)
+	if err != nil {
+		return false, err
+	}
+	if res.ExitCode != 0 {
+		return false, fmt.Errorf("locale -a: %s", strings.TrimSpace(string(res.Stderr)))
+	}
+	return LocaleListHas(string(res.Stdout), name), nil
+}
+
+const localeGenPath = "/etc/locale.gen"
+
+// localeLang returns the language prefix of a locale name, such as "de" from
+// "de_DE.UTF-8", used to name the glibc-langpack-* package on Red Hat hosts.
+func localeLang(name string) string {
+	if i := strings.IndexAny(name, "_.@"); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// localeCharset returns the charset column to append to /etc/locale.gen when
+// name isn't listed there yet.
+func localeCharset(name string) string {
+	_, enc, ok := strings.Cut(name, ".")
+	if !ok {
+		return "UTF-8"
+	}
+	if i := strings.Index(enc, "@"); i >= 0 {
+		enc = enc[:i]
+	}
+	if enc == "" {
+		return "UTF-8"
+	}
+	return enc
+}
+
+// editLocaleGen enables (absent=false) or comments out (absent=true) name in
+// the contents of /etc/locale.gen, returning the updated text and whether
+// anything changed.
+func editLocaleGen(content, name string, absent bool) (string, bool) {
+	raw := strings.TrimSuffix(content, "\n")
+	var lines []string
+	if raw != "" {
+		lines = strings.Split(raw, "\n")
+	}
+	want := NormalizeLocale(name)
+
+	if absent {
+		changed := false
+		for i, line := range lines {
+			trimmed := strings.TrimLeft(line, " \t")
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 1 && len(fields) <= 2 && NormalizeLocale(fields[0]) == want {
+				lines[i] = "# " + trimmed
+				changed = true
+			}
+		}
+		if !changed {
+			return content, false
+		}
+		return strings.Join(lines, "\n") + "\n", true
+	}
+
+	commentIdx := -1
+	commentBody := ""
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "#") {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 1 && len(fields) <= 2 && NormalizeLocale(fields[0]) == want {
+				return content, false
+			}
+			continue
+		}
+		if commentIdx >= 0 {
+			continue
+		}
+		body := strings.TrimLeft(strings.TrimPrefix(trimmed, "#"), " \t")
+		fields := strings.Fields(body)
+		// Commented locale entries always carry "<locale> <charset>"; prose
+		// comments with more words are skipped.
+		if len(fields) == 2 && NormalizeLocale(fields[0]) == want {
+			commentIdx = i
+			commentBody = body
+		}
+	}
+	if commentIdx >= 0 {
+		lines[commentIdx] = commentBody
+	} else {
+		lines = append(lines, name+" "+localeCharset(name))
+	}
+	return strings.Join(lines, "\n") + "\n", true
+}
+
+// ApplyLocaleGen generates name on the host, or removes it when Absent is
+// true. On Debian and Ubuntu it edits /etc/locale.gen and runs locale-gen; on
+// the Red Hat family there is no locale-gen, so it fails and names the
+// glibc-langpack-* package to manage with a package step instead.
+func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
+	if err := g.Validate(); err != nil {
+		return err
+	}
+	have, err := ReadLocaleGen(ctx, r, g.Name)
+	if err != nil {
+		return err
+	}
+	if have == !g.Absent {
+		return nil
+	}
+
+	res, err := r.Run(ctx, "if [ -L /etc/locale.gen ]; then echo symlink; else command -v locale-gen || true; fi", nil)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return errors.New(strings.TrimSpace(string(res.Stderr) + string(res.Stdout)))
+	}
+	localeGenBin := strings.TrimSpace(string(res.Stdout))
+	if localeGenBin == "symlink" {
+		return errors.New("/etc/locale.gen is a symbolic link; refusing to overwrite it")
+	}
+	if localeGenBin == "" {
+		lang := localeLang(g.Name)
+		if g.Absent {
+			return fmt.Errorf("locale %s can't be removed without locale-gen; on the Red Hat family remove glibc-langpack-%s with a package step instead", g.Name, lang)
+		}
+		return fmt.Errorf("locale %s isn't installed; on the Red Hat family add a package step for glibc-langpack-%s first, or on Debian and Ubuntu install the locales package", g.Name, lang)
+	}
+
+	a, err := file.Read(ctx, r, localeGenPath)
+	if err != nil {
+		return err
+	}
+	mode, owner, group := a.Mode, a.Owner, a.Group
+	if mode == "" {
+		mode = "0644"
+	}
+	if owner == "" {
+		owner = "root"
+	}
+	if group == "" {
+		group = "root"
+	}
+
+	changed := false
+	if a.Exists {
+		var updated string
+		updated, changed = editLocaleGen(a.Content, g.Name, g.Absent)
+		if changed {
+			if err := file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: updated, Mode: mode, Owner: owner, Group: group}); err != nil {
+				return err
+			}
+		}
+	}
+
+	restore := func() {
+		if changed {
+			_ = file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: a.Content, Mode: mode, Owner: owner, Group: group})
+		}
+	}
+
+	if g.Absent {
+		// Ubuntu's locale-gen keeps already-compiled locales unless --purge
+		// is passed, and also reads /var/lib/locales/supported.d/*. Debian's
+		// locale-gen always rebuilds from /etc/locale.gen and takes no --purge.
+		re := strings.ReplaceAll(g.Name, ".", `\.`)
+		script := fmt.Sprintf(`set -e
+re=%[1]s
+if [ -d /var/lib/locales/supported.d ]; then
+  for f in /var/lib/locales/supported.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    if grep -Eiq "^[[:space:]]*${re}([[:space:]]|$)" "$f"; then
+      sed -E -i "/^[[:space:]]*${re}([[:space:]]|$)/Id" "$f"
+    fi
+  done
+fi
+if grep -q -- '--purge' %[2]s 2>/dev/null; then
+  locale-gen --purge >/dev/null
+else
+  locale-gen >/dev/null
+fi`, ssh.Quote(re), ssh.Quote(localeGenBin))
+		if err := check(r.Run(ctx, script, nil)); err != nil {
+			restore()
+			return err
+		}
+	} else {
+		cmd := "locale-gen >/dev/null"
+		if !a.Exists {
+			cmd = "locale-gen " + ssh.Quote(g.Name) + " >/dev/null"
+		}
+		if err := check(r.Run(ctx, cmd, nil)); err != nil {
+			restore()
+			return err
+		}
+	}
+
+	// locale-gen on Debian/Ubuntu/Arch ignores localedef errors and can exit 0
+	// without generating (or removing) the locale, so read locale -a back.
+	have, err = ReadLocaleGen(ctx, r, g.Name)
+	if err != nil {
+		restore()
+		return err
+	}
+	if have != !g.Absent {
+		restore()
+		if g.Absent {
+			return fmt.Errorf("locale %s is still listed by locale -a after running locale-gen; it may be built in or enabled by a package", g.Name)
+		}
+		return fmt.Errorf("locale %s still isn't listed by locale -a after running locale-gen; check that it is listed in /usr/share/i18n/SUPPORTED", g.Name)
+	}
+	return nil
+}
+
 // ApplyLocale sets the system's LANG. A locale that isn't installed is
 // generated where locale-gen exists (Debian, Ubuntu): it's enabled in
 // /etc/locale.gen and built alone with localedef, so other compiled locales
 // stay. On the Red Hat family it needs its glibc-langpack package first.
 func ApplyLocale(ctx context.Context, r modules.Runner, name string) error {
-	if err := ValidateLocale(name); err != nil {
+	if err := ApplyLocaleGen(ctx, r, LocaleGen{Name: name}); err != nil {
 		return err
 	}
 	script := fmt.Sprintf(`set -e
 want=%[1]s
-have() { locale -a 2>/dev/null | sed 's/\.utf-*8/.utf8/I' | grep -qix -- "$(printf '%%s' "$want" | sed 's/\.utf-*8/.utf8/I')"; }
-if ! have; then
-  if command -v locale-gen >/dev/null 2>&1; then
-    if [ -f /etc/locale.gen ]; then
-      grep -q "^[# ]*$want " /etc/locale.gen && sed -i "s/^[# ]*\($want \)/\1/" /etc/locale.gen || echo "$want UTF-8" >> /etc/locale.gen
-      # Build just this locale, the way locale-gen builds each line. A bare
-      # locale-gen deletes every compiled locale locale.gen doesn't list,
-      # such as ones made with localedef or from locales-all (#2272).
-      charset=$(sed -n "s/^$want[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p" /etc/locale.gen | head -n 1)
-      # locale-gen skips a line with no charset; building one would silently give ASCII.
-      if [ -z "$charset" ]; then echo "/etc/locale.gen names $want with no charset; add one, such as UTF-8" >&2; exit 1; fi
-      base=${want%%%%.*}; base=${base%%%%@*}
-      at=${want#*@}; if [ "$at" = "$want" ]; then at=; else at="@$at"; fi
-      if [ -e "/usr/local/share/i18n/locales/$want" ]; then input="/usr/local/share/i18n/locales/$want"
-      elif [ -e "/usr/share/i18n/locales/$want" ]; then input=$want
-      elif [ -e "/usr/local/share/i18n/locales/$base$at" ]; then input="/usr/local/share/i18n/locales/$base$at"
-      else input=$base$at; fi
-      alias=; if [ -r /usr/share/locale/locale.alias ]; then alias=/usr/share/locale/locale.alias; fi
-      # -c and || : as locale-gen does: localedef exits non-zero on warnings; have() below decides.
-      # Newer locale-gen sets I18NPATH so a custom locale can copy another from /usr/local.
-      i18n=; if [ -d /usr/local/share/i18n/locales ]; then i18n=/usr/local/share/i18n/; fi
-      ${i18n:+env I18NPATH="$i18n"} localedef -i "$input" -c -f "$charset" ${alias:+-A "$alias"} "$want" >/dev/null || :
-    else
-      locale-gen "$want" >/dev/null
-    fi
-  fi
-fi
-if ! have; then
-  lang=${want%%%%_*}
-  echo "locale $want isn't installed; on the Red Hat family add a package step for glibc-langpack-$lang first" >&2
-  exit 1
-fi
 if command -v update-locale >/dev/null 2>&1; then
   update-locale LANG="$want"
 elif localectl set-locale LANG="$want" 2>/dev/null; then

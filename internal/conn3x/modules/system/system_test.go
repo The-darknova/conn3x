@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/opentofu/opentofu/internal/conn3x/modules"
 	"github.com/opentofu/opentofu/internal/conn3x/transport/ssh"
 )
 
@@ -190,4 +191,232 @@ func TestApplyLocaleBuildsOnlyThatLocale(t *testing.T) {
 	if ApplyLocale(context.Background(), h, "de_DE.UTF-8'; rm -rf /'") == nil || len(h.ran) != 1 {
 		t.Fatal("an unsafe locale name reached the host")
 	}
+}
+
+func TestLocaleListHas(t *testing.T) {
+	out := "C\nC.utf8\nPOSIX\nde_DE.utf8\nde_DE.iso88591\nde_DE.utf8@euro\nsr_RS@latin\n"
+	for _, want := range []string{
+		"C", "C.UTF-8", "C.utf8", "POSIX",
+		"de_DE.UTF-8", "de_DE.utf8", "de_DE.UTF8",
+		"de_DE.ISO-8859-1", "de_DE.iso88591",
+		"de_DE.UTF-8@euro", "sr_RS@latin",
+	} {
+		if !LocaleListHas(out, want) {
+			t.Errorf("LocaleListHas missed %q", want)
+		}
+	}
+	for _, missing := range []string{"en_US.UTF-8", "en_GB.UTF-8", "de_DE", "de_DE@euro", "fr_FR.UTF-8"} {
+		if LocaleListHas(out, missing) {
+			t.Errorf("LocaleListHas matched missing %q", missing)
+		}
+	}
+}
+
+func TestEditLocaleGen(t *testing.T) {
+	const base = "# de_DE.UTF-8 is a German locale\n# de_DE.UTF-8 UTF-8\n# de_DE ISO-8859-1\nen_US.UTF-8 UTF-8\n"
+
+	// Uncommenting finds the real entry, not the prose comment above it.
+	got, changed := editLocaleGen(base, "de_DE.UTF-8", false)
+	if !changed {
+		t.Fatal("expected change uncommenting de_DE.UTF-8")
+	}
+	want := "# de_DE.UTF-8 is a German locale\nde_DE.UTF-8 UTF-8\n# de_DE ISO-8859-1\nen_US.UTF-8 UTF-8\n"
+	if got != want {
+		t.Fatalf("uncommented =\n%s\nwant:\n%s", got, want)
+	}
+
+	// Normalized spelling (de_DE.utf8) matches the commented canonical line.
+	gotNorm, changed := editLocaleGen(base, "de_DE.utf8", false)
+	if !changed || gotNorm != want {
+		t.Fatalf("normalized uncomment changed=%v got:\n%s", changed, gotNorm)
+	}
+
+	// Already enabled is a no-op.
+	if gotSame, changed := editLocaleGen(want, "de_DE.UTF-8", false); changed || gotSame != want {
+		t.Fatalf("already enabled changed=%v", changed)
+	}
+
+	// Missing entry is appended with its charset.
+	gotAdd, changed := editLocaleGen(base, "fr_FR.UTF-8", false)
+	if !changed || !strings.HasSuffix(gotAdd, "fr_FR.UTF-8 UTF-8\n") {
+		t.Fatalf("append changed=%v got:\n%s", changed, gotAdd)
+	}
+	gotISO, changed := editLocaleGen(base, "fr_FR.ISO-8859-1", false)
+	if !changed || !strings.HasSuffix(gotISO, "fr_FR.ISO-8859-1 ISO-8859-1\n") {
+		t.Fatalf("append ISO changed=%v got:\n%s", changed, gotISO)
+	}
+
+	// Absent comments out an active line and leaves already-commented lines alone.
+	gotOff, changed := editLocaleGen(want, "de_DE.UTF-8", true)
+	if !changed || gotOff != base {
+		t.Fatalf("absent changed=%v got:\n%s\nwant:\n%s", changed, gotOff, base)
+	}
+	if _, changed := editLocaleGen(base, "de_DE.UTF-8", true); changed {
+		t.Fatal("absent on already-commented locale should not change")
+	}
+}
+
+// localeGenHost fakes a host for ApplyLocaleGen unit tests.
+type localeGenHost struct {
+	locales     []string
+	localeGen   string // empty simulates Red Hat (no locale-gen)
+	symlink     bool
+	fileExists  bool
+	fileContent string
+	// ignoreGen simulates locale-gen exiting 0 without changing locale -a.
+	ignoreGen bool
+	ran       []string
+}
+
+func (h *localeGenHost) ReadFile(_ context.Context, p string) (modules.FileStat, error) {
+	if p != localeGenPath || !h.fileExists {
+		return modules.FileStat{}, nil
+	}
+	return modules.FileStat{
+		Exists:  true,
+		Regular: true,
+		Mode:    0o644,
+		Owner:   "root",
+		Group:   "root",
+		Content: []byte(h.fileContent),
+	}, nil
+}
+
+func (h *localeGenHost) Run(_ context.Context, cmd string, stdin []byte) (ssh.Result, error) {
+	h.ran = append(h.ran, cmd)
+	switch {
+	case cmd == "locale -a":
+		return ssh.Result{Stdout: []byte(strings.Join(h.locales, "\n") + "\n")}, nil
+	case strings.Contains(cmd, "command -v locale-gen"):
+		if h.symlink {
+			return ssh.Result{Stdout: []byte("symlink\n")}, nil
+		}
+		if h.localeGen == "" {
+			return ssh.Result{}, nil
+		}
+		return ssh.Result{Stdout: []byte(h.localeGen + "\n")}, nil
+	case strings.Contains(cmd, `cat > "$tmp"`):
+		h.fileExists = true
+		h.fileContent = string(stdin)
+		return ssh.Result{}, nil
+	case strings.Contains(cmd, "locale-gen"):
+		if h.ignoreGen {
+			return ssh.Result{}, nil
+		}
+		// Rebuild locales from uncommented lines in /etc/locale.gen, keeping
+		// built-ins C, C.utf8 and POSIX.
+		next := []string{"C", "C.utf8", "POSIX"}
+		if h.fileExists {
+			for _, line := range strings.Split(h.fileContent, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 1 {
+					next = append(next, NormalizeLocale(fields[0]))
+				}
+			}
+		}
+		h.locales = next
+		return ssh.Result{}, nil
+	}
+	return ssh.Result{}, nil
+}
+
+func TestApplyLocaleGen(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("invalid name rejected before running commands", func(t *testing.T) {
+		h := &localeGenHost{}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE;rm -rf /"}); err == nil {
+			t.Fatal("accepted invalid locale name")
+		}
+		if len(h.ran) != 0 {
+			t.Fatalf("ran commands for invalid name: %v", h.ran)
+		}
+	})
+
+	t.Run("already present is a no-op", func(t *testing.T) {
+		h := &localeGenHost{locales: []string{"C", "C.utf8", "de_DE.utf8"}}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.ran) != 1 {
+			t.Fatalf("expected only locale -a, ran: %v", h.ran)
+		}
+	})
+
+	t.Run("debian generates and removes", func(t *testing.T) {
+		h := &localeGenHost{
+			locales:     []string{"C", "C.utf8", "POSIX"},
+			localeGen:   "/usr/sbin/locale-gen",
+			fileExists:  true,
+			fileContent: "# de_DE.UTF-8 UTF-8\n",
+		}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8"}); err != nil {
+			t.Fatal(err)
+		}
+		if h.fileContent != "de_DE.UTF-8 UTF-8\n" {
+			t.Fatalf("fileContent = %q", h.fileContent)
+		}
+		if !LocaleListHas(strings.Join(h.locales, "\n"), "de_DE.UTF-8") {
+			t.Fatalf("locales = %v", h.locales)
+		}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8", Absent: true}); err != nil {
+			t.Fatal(err)
+		}
+		if h.fileContent != "# de_DE.UTF-8 UTF-8\n" {
+			t.Fatalf("after absent fileContent = %q", h.fileContent)
+		}
+		if LocaleListHas(strings.Join(h.locales, "\n"), "de_DE.UTF-8") {
+			t.Fatalf("locale still present: %v", h.locales)
+		}
+	})
+
+	t.Run("redhat missing locale names glibc-langpack package", func(t *testing.T) {
+		h := &localeGenHost{locales: []string{"C", "C.utf8", "POSIX"}}
+		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8"})
+		if err == nil || !strings.Contains(err.Error(), "glibc-langpack-de") {
+			t.Fatalf("err = %v, want glibc-langpack-de hint", err)
+		}
+	})
+
+	t.Run("redhat absent names glibc-langpack package", func(t *testing.T) {
+		h := &localeGenHost{locales: []string{"C", "C.utf8", "de_DE.utf8"}}
+		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8", Absent: true})
+		if err == nil || !strings.Contains(err.Error(), "glibc-langpack-de") {
+			t.Fatalf("err = %v, want glibc-langpack-de hint", err)
+		}
+	})
+
+	t.Run("read-back failure restores /etc/locale.gen", func(t *testing.T) {
+		const orig = "# zz_ZZ.UTF-8 UTF-8\n"
+		h := &localeGenHost{
+			locales:     []string{"C", "C.utf8", "POSIX"},
+			localeGen:   "/usr/sbin/locale-gen",
+			fileExists:  true,
+			fileContent: orig,
+			ignoreGen:   true,
+		}
+		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "zz_ZZ.UTF-8"})
+		if err == nil || !strings.Contains(err.Error(), "still isn't listed") {
+			t.Fatalf("err = %v, want read-back failure", err)
+		}
+		if h.fileContent != orig {
+			t.Fatalf("/etc/locale.gen was not restored: %q", h.fileContent)
+		}
+	})
+
+	t.Run("refuses symlink /etc/locale.gen", func(t *testing.T) {
+		h := &localeGenHost{
+			locales:   []string{"C", "C.utf8", "POSIX"},
+			localeGen: "/usr/sbin/locale-gen",
+			symlink:   true,
+		}
+		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8"})
+		if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("err = %v, want symbolic link error", err)
+		}
+	})
 }
