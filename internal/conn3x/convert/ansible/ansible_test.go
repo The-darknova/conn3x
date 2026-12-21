@@ -366,6 +366,14 @@ func TestConvertsLocaleGen(t *testing.T) {
 			}
 		}
 	}
+	// Equivalent spellings in a single list deduplicate to one step.
+	dedup := convertWithKey(t, "    - community.general.locale_gen: {name: [en_US.UTF-8, en_US.utf8]}\n")
+	if dedup.Converted != 1 || len(dedup.Review) != 0 {
+		t.Fatalf("dedup: converted %d, review %+v", dedup.Converted, dedup.Review)
+	}
+	if got := strings.Count(string(dedup.HCL), "locale_gen {"); got != 1 {
+		t.Fatalf("dedup produced %d locale_gen blocks, want 1:\n%s", got, dedup.HCL)
+	}
 	for _, bad := range []string{
 		"community.general.locale_gen: {name: de_DE.UTF-8, state: latest}",
 		"community.general.locale_gen: {name: 'de_DE;rm'}",

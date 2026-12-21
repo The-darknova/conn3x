@@ -5257,13 +5257,24 @@ func localeGenModule(in *input) ([]step, string) {
 	} else {
 		st = in.state("present", "present", "absent")
 	}
-	var steps []step
+	seen := map[string]bool{}
+	var unique []string
 	for _, n := range names {
+		key := n
 		if !strings.Contains(n, "\x00") {
 			if err := system.ValidateLocale(n); err != nil {
 				return nil, "can't be a locale_gen step: " + err.Error()
 			}
+			key = system.NormalizeLocale(n)
 		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, n)
+	}
+	var steps []step
+	for _, n := range unique {
 		attrs := []attr{s("name", n)}
 		switch {
 		case stVar != nil:
@@ -5272,7 +5283,7 @@ func localeGenModule(in *input) ([]step, string) {
 			attrs = append(attrs, s("state", st))
 		}
 		suffix := ""
-		if len(names) > 1 {
+		if len(unique) > 1 {
 			suffix = n
 		}
 		steps = append(steps, step{module: "locale_gen", attrs: attrs, suffix: suffix})

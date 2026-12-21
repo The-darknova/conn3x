@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/zclconf/go-cty/cty"
@@ -219,7 +220,7 @@ func localeGenSchema() providers.Schema {
 			"revision":  revisionAttr(),
 			"name":      {Type: cty.String, Required: true, Description: "Locale name, such as de_DE.UTF-8."},
 			"state":     {Type: cty.String, Optional: true, Description: "\"present\" (default) generates the locale if missing; \"absent\" removes it."},
-			"on_remove": {Type: cty.String, Optional: true, Computed: true, Description: "\"forget\" (default) leaves the locale as it is, \"delete\" removes it."},
+			"on_remove": {Type: cty.String, Optional: true, Computed: true, Description: "\"forget\" (default) leaves the locale as it is, \"delete\" removes it on hosts with locale-gen and warns and forgets on the Red Hat family."},
 			"in_sync":   {Type: cty.Bool, Computed: true, Description: "Whether the locale is generated, or absent, as wanted."},
 		},
 		BlockTypes: map[string]*configschema.NestedBlock{"ssh": connectionBlock()},
@@ -264,7 +265,8 @@ func readLocaleGen(ctx context.Context, req providers.ReadResourceRequest) provi
 }
 
 func applyLocaleGen(ctx context.Context, req providers.ApplyResourceChangeRequest) providers.ApplyResourceChangeResponse {
-	return applyPathResource(ctx, req,
+	var destroyWarn string
+	resp := applyPathResource(ctx, req,
 		func(ctx context.Context, h *hostConn, planned cty.Value) (cty.Value, error) {
 			g := localeGenFrom(planned)
 			if err := system.ApplyLocaleGen(ctx, h, g); err != nil {
@@ -275,9 +277,18 @@ func applyLocaleGen(ctx context.Context, req providers.ApplyResourceChangeReques
 		func(ctx context.Context, h *hostConn, prior cty.Value) error {
 			g := localeGenFrom(prior)
 			g.Absent = true
-			if err := system.ApplyLocaleGen(ctx, h, g); err != nil {
+			err := system.ApplyLocaleGen(ctx, h, g)
+			if errors.Is(err, system.ErrNoLocaleGen) {
+				destroyWarn = fmt.Sprintf("locale_gen %s: %s; leaving the locale and forgetting the step", g.Name, err)
+				return nil
+			}
+			if err != nil {
 				return fmt.Errorf("locale_gen %s: %w", g.Name, err)
 			}
 			return nil
 		})
+	if destroyWarn != "" && !resp.Diagnostics.HasErrors() {
+		resp.Diagnostics = resp.Diagnostics.Append(tfdiags.SimpleWarning(destroyWarn))
+	}
+	return resp
 }

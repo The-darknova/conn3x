@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/opentofu/opentofu/internal/conn3x/modules"
@@ -251,6 +252,20 @@ func ReadLocaleGen(ctx context.Context, r modules.Runner, name string) (bool, er
 
 const localeGenPath = "/etc/locale.gen"
 
+// ErrNoLocaleGen is returned when a host has no locale-gen command, as on
+// the Red Hat family where locales come from glibc-langpack-* packages.
+var ErrNoLocaleGen = errors.New("locale-gen isn't installed")
+
+// isBuiltinLocale reports whether name is a locale glibc always ships and
+// can't be removed by locale_gen.
+func isBuiltinLocale(name string) bool {
+	switch NormalizeLocale(name) {
+	case "C", "POSIX", "C.utf8":
+		return true
+	}
+	return false
+}
+
 // localeLang returns the language prefix of a locale name, such as "de" from
 // "de_DE.UTF-8", used to name the glibc-langpack-* package on Red Hat hosts.
 func localeLang(name string) string {
@@ -276,10 +291,49 @@ func localeCharset(name string) string {
 	return enc
 }
 
+// localeGenLineNames returns the normalized locale names a /etc/locale.gen
+// or supported.d entry generates. A line without a codeset in its first column
+// (such as "de_DE ISO-8859-1" or "de_DE@euro ISO-8859-15") produces both the
+// bare name and the name with the charset column inserted.
+func localeGenLineNames(fields []string) []string {
+	if len(fields) == 0 || len(fields) > 2 {
+		return nil
+	}
+	first := NormalizeLocale(fields[0])
+	if len(fields) == 2 && !strings.Contains(fields[0], ".") {
+		base, mod, hasMod := strings.Cut(fields[0], "@")
+		withEnc := base + "." + fields[1]
+		if hasMod {
+			withEnc += "@" + mod
+		}
+		if second := NormalizeLocale(withEnc); second != first {
+			return []string{first, second}
+		}
+	}
+	return []string{first}
+}
+
+// enabledLocaleNames returns every normalized locale name enabled by active
+// lines in a locale.gen-formatted file.
+func enabledLocaleNames(content string) map[string]bool {
+	out := map[string]bool{}
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		for _, n := range localeGenLineNames(strings.Fields(trimmed)) {
+			out[n] = true
+		}
+	}
+	return out
+}
+
 // editLocaleGen enables (absent=false) or comments out (absent=true) name in
-// the contents of /etc/locale.gen, returning the updated text and whether
-// anything changed.
-func editLocaleGen(content, name string, absent bool) (string, bool) {
+// the contents of /etc/locale.gen, returning the updated text, whether
+// anything changed, and (when absent is true) the normalized locale names
+// covered by the lines that were commented out.
+func editLocaleGen(content, name string, absent bool) (string, bool, []string) {
 	raw := strings.TrimSuffix(content, "\n")
 	var lines []string
 	if raw != "" {
@@ -289,21 +343,24 @@ func editLocaleGen(content, name string, absent bool) (string, bool) {
 
 	if absent {
 		changed := false
+		var matched []string
 		for i, line := range lines {
 			trimmed := strings.TrimLeft(line, " \t")
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
 			}
 			fields := strings.Fields(trimmed)
-			if len(fields) >= 1 && len(fields) <= 2 && NormalizeLocale(fields[0]) == want {
+			names := localeGenLineNames(fields)
+			if slices.Contains(names, want) {
 				lines[i] = "# " + trimmed
 				changed = true
+				matched = append(matched, names...)
 			}
 		}
 		if !changed {
-			return content, false
+			return content, false, nil
 		}
-		return strings.Join(lines, "\n") + "\n", true
+		return strings.Join(lines, "\n") + "\n", true, matched
 	}
 
 	commentIdx := -1
@@ -314,9 +371,8 @@ func editLocaleGen(content, name string, absent bool) (string, bool) {
 			continue
 		}
 		if !strings.HasPrefix(trimmed, "#") {
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 1 && len(fields) <= 2 && NormalizeLocale(fields[0]) == want {
-				return content, false
+			if slices.Contains(localeGenLineNames(strings.Fields(trimmed)), want) {
+				return content, false, nil
 			}
 			continue
 		}
@@ -327,7 +383,7 @@ func editLocaleGen(content, name string, absent bool) (string, bool) {
 		fields := strings.Fields(body)
 		// Commented locale entries always carry "<locale> <charset>"; prose
 		// comments with more words are skipped.
-		if len(fields) == 2 && NormalizeLocale(fields[0]) == want {
+		if len(fields) == 2 && slices.Contains(localeGenLineNames(fields), want) {
 			commentIdx = i
 			commentBody = body
 		}
@@ -337,13 +393,124 @@ func editLocaleGen(content, name string, absent bool) (string, bool) {
 	} else {
 		lines = append(lines, name+" "+localeCharset(name))
 	}
-	return strings.Join(lines, "\n") + "\n", true
+	return strings.Join(lines, "\n") + "\n", true, nil
+}
+
+const supportedDFileMarker = "===CONN3X_FILE=== "
+
+// readSupportedD reads regular, non-symlink files under
+// /var/lib/locales/supported.d without modifying them.
+func readSupportedD(ctx context.Context, r modules.Runner) ([]struct{ path, content string }, error) {
+	script := fmt.Sprintf(`if [ -d /var/lib/locales/supported.d ]; then
+  for f in /var/lib/locales/supported.d/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    printf '%s%%s\n' "$f"
+    cat "$f"
+    printf '\n'
+  done
+fi`, supportedDFileMarker)
+	res, err := r.Run(ctx, script, nil)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("reading /var/lib/locales/supported.d: %s", strings.TrimSpace(string(res.Stderr)))
+	}
+	var files []struct{ path, content string }
+	var curPath string
+	var curLines []string
+	flush := func() {
+		if curPath != "" {
+			files = append(files, struct{ path, content string }{curPath, strings.Join(curLines, "\n")})
+		}
+	}
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
+		if p, ok := strings.CutPrefix(line, supportedDFileMarker); ok {
+			flush()
+			curPath = p
+			curLines = nil
+			continue
+		}
+		if curPath != "" {
+			curLines = append(curLines, line)
+		}
+	}
+	flush()
+	return files, nil
+}
+
+// owningPackage returns the package that owns path according to dpkg-query
+// or rpm, or "" if the path isn't owned by any package.
+func owningPackage(ctx context.Context, r modules.Runner, path string) string {
+	script := fmt.Sprintf(`if command -v dpkg-query >/dev/null 2>&1; then
+  dpkg-query -S %[1]s 2>/dev/null || true
+elif command -v rpm >/dev/null 2>&1; then
+  rpm -qf --qf '%%{NAME}\n' %[1]s 2>/dev/null || true
+fi`, ssh.Quote(path))
+	res, err := r.Run(ctx, script, nil)
+	if err != nil || res.ExitCode != 0 {
+		return ""
+	}
+	line := strings.TrimSpace(strings.Split(strings.TrimSpace(string(res.Stdout)), "\n")[0])
+	if line == "" {
+		return ""
+	}
+	if pkg, _, ok := strings.Cut(line, ":"); ok {
+		return strings.TrimSpace(pkg)
+	}
+	return line
+}
+
+// listLocaleArchive returns the entries stored in /usr/lib/locale/locale-archive,
+// or nil if no archive file exists.
+func listLocaleArchive(ctx context.Context, r modules.Runner) ([]string, error) {
+	res, err := r.Run(ctx, "if [ -f /usr/lib/locale/locale-archive ]; then localedef --list-archive; fi", nil)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("localedef --list-archive: %s", strings.TrimSpace(string(res.Stderr)))
+	}
+	var out []string
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out, nil
+}
+
+// listLocaleDirs returns non-symlink directory names directly under /usr/lib/locale.
+func listLocaleDirs(ctx context.Context, r modules.Runner) ([]string, error) {
+	res, err := r.Run(ctx, `if [ -d /usr/lib/locale ]; then
+  for d in /usr/lib/locale/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    printf '%s\n' "${d#/usr/lib/locale/}"
+  done
+fi`, nil)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("listing /usr/lib/locale: %s", strings.TrimSpace(string(res.Stderr)))
+	}
+	var out []string
+	for _, line := range strings.Split(string(res.Stdout), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out, nil
 }
 
 // ApplyLocaleGen generates name on the host, or removes it when Absent is
-// true. On Debian and Ubuntu it edits /etc/locale.gen and runs locale-gen; on
-// the Red Hat family there is no locale-gen, so it fails and names the
-// glibc-langpack-* package to manage with a package step instead.
+// true. On Debian and Ubuntu, generating enables the locale in /etc/locale.gen
+// and runs locale-gen --keep-existing so unrelated locales stay intact;
+// removing comments it out in /etc/locale.gen and deletes only that locale
+// with localedef --delete-from-archive (refusing built-in or package-owned
+// locales without touching package files). On the Red Hat family there is no
+// locale-gen, so it fails with ErrNoLocaleGen naming the glibc-langpack-*
+// package to manage with a package step instead.
 func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 	if err := g.Validate(); err != nil {
 		return err
@@ -354,6 +521,9 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 	}
 	if have == !g.Absent {
 		return nil
+	}
+	if g.Absent && isBuiltinLocale(g.Name) {
+		return fmt.Errorf("locale %s is built in and can't be removed", g.Name)
 	}
 
 	res, err := r.Run(ctx, "if [ -L /etc/locale.gen ]; then echo symlink; else command -v locale-gen || true; fi", nil)
@@ -368,11 +538,14 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 		return errors.New("/etc/locale.gen is a symbolic link; refusing to overwrite it")
 	}
 	if localeGenBin == "" {
+		if isBuiltinLocale(g.Name) {
+			return fmt.Errorf("locale %s isn't installed (%w)", g.Name, ErrNoLocaleGen)
+		}
 		lang := localeLang(g.Name)
 		if g.Absent {
-			return fmt.Errorf("locale %s can't be removed without locale-gen; on the Red Hat family remove glibc-langpack-%s with a package step instead", g.Name, lang)
+			return fmt.Errorf("locale %s can't be removed (%w); on the Red Hat family remove glibc-langpack-%s with a package step instead", g.Name, ErrNoLocaleGen, lang)
 		}
-		return fmt.Errorf("locale %s isn't installed; on the Red Hat family add a package step for glibc-langpack-%s first, or on Debian and Ubuntu install the locales package", g.Name, lang)
+		return fmt.Errorf("locale %s isn't installed (%w); on the Red Hat family add a package step for glibc-langpack-%s first, or on Debian and Ubuntu install the locales package", g.Name, ErrNoLocaleGen, lang)
 	}
 
 	a, err := file.Read(ctx, r, localeGenPath)
@@ -390,73 +563,208 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 		group = "root"
 	}
 
-	changed := false
-	if a.Exists {
-		var updated string
-		updated, changed = editLocaleGen(a.Content, g.Name, g.Absent)
-		if changed {
-			if err := file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: updated, Mode: mode, Owner: owner, Group: group}); err != nil {
-				return err
-			}
-		}
-	}
-
-	restore := func() {
-		if changed {
-			_ = file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: a.Content, Mode: mode, Owner: owner, Group: group})
-		}
-	}
-
 	if g.Absent {
-		// Ubuntu's locale-gen keeps already-compiled locales unless --purge
-		// is passed, and also reads /var/lib/locales/supported.d/*. Debian's
-		// locale-gen always rebuilds from /etc/locale.gen and takes no --purge.
-		re := strings.ReplaceAll(g.Name, ".", `\.`)
-		script := fmt.Sprintf(`set -e
-re=%[1]s
-if [ -d /var/lib/locales/supported.d ]; then
-  for f in /var/lib/locales/supported.d/*; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    if grep -Eiq "^[[:space:]]*${re}([[:space:]]|$)" "$f"; then
-      sed -E -i "/^[[:space:]]*${re}([[:space:]]|$)/Id" "$f"
-    fi
-  done
-fi
-if grep -q -- '--purge' %[2]s 2>/dev/null; then
-  locale-gen --purge >/dev/null
-else
-  locale-gen >/dev/null
-fi`, ssh.Quote(re), ssh.Quote(localeGenBin))
-		if err := check(r.Run(ctx, script, nil)); err != nil {
-			restore()
+		return removeLocaleGen(ctx, r, g.Name, a, mode, owner, group)
+	}
+
+	updated, changed, _ := editLocaleGen(a.Content, g.Name, false)
+	wrote := false
+	if changed || !a.Exists {
+		if err := file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: updated, Mode: mode, Owner: owner, Group: group}); err != nil {
 			return err
 		}
-	} else {
-		cmd := "locale-gen >/dev/null"
-		if !a.Exists {
-			cmd = "locale-gen " + ssh.Quote(g.Name) + " >/dev/null"
+		wrote = true
+	}
+	restore := func() {
+		if !wrote {
+			return
 		}
-		if err := check(r.Run(ctx, cmd, nil)); err != nil {
+		if a.Exists {
+			_ = file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: a.Content, Mode: mode, Owner: owner, Group: group})
+		} else {
+			_ = file.Delete(ctx, r, localeGenPath)
+		}
+	}
+
+	// Debian and Ubuntu's locale-gen accept --keep-existing to add new locales
+	// without wiping locale-archive or /usr/lib/locale/*. Probe the script with
+	// grep rather than running locale-gen --help because Debian and Arch's
+	// locale-gen scripts ignore unknown arguments and immediately rebuild.
+	keepRes, err := r.Run(ctx, "grep -q -- '--keep-existing' "+ssh.Quote(localeGenBin)+" 2>/dev/null && echo yes || true", nil)
+	if err != nil {
+		restore()
+		return err
+	}
+	cmd := "locale-gen --keep-existing >/dev/null"
+	if strings.TrimSpace(string(keepRes.Stdout)) != "yes" {
+		if lost, err := unlistedArchiveLocales(ctx, r, updated); err != nil {
 			restore()
 			return err
+		} else if len(lost) > 0 {
+			restore()
+			return fmt.Errorf("running locale-gen on this host rebuilds locale-archive and would remove unlisted locale(s): %s; add them to /etc/locale.gen first", strings.Join(lost, ", "))
 		}
+		cmd = "locale-gen >/dev/null"
+	}
+	if err := check(r.Run(ctx, cmd, nil)); err != nil {
+		restore()
+		return err
 	}
 
 	// locale-gen on Debian/Ubuntu/Arch ignores localedef errors and can exit 0
-	// without generating (or removing) the locale, so read locale -a back.
+	// without generating the locale, so read locale -a back.
 	have, err = ReadLocaleGen(ctx, r, g.Name)
 	if err != nil {
 		restore()
 		return err
 	}
-	if have != !g.Absent {
+	if !have {
 		restore()
-		if g.Absent {
-			return fmt.Errorf("locale %s is still listed by locale -a after running locale-gen; it may be built in or enabled by a package", g.Name)
-		}
 		return fmt.Errorf("locale %s still isn't listed by locale -a after running locale-gen; check that it is listed in /usr/share/i18n/SUPPORTED", g.Name)
 	}
 	return nil
+}
+
+// removeLocaleGen removes a single locale without rebuilding locale-archive or
+// touching package-owned files in /var/lib/locales/supported.d or
+// /usr/lib/locale/.
+func removeLocaleGen(ctx context.Context, r modules.Runner, name string, a file.Actual, mode, owner, group string) error {
+	want := NormalizeLocale(name)
+
+	// Refuse locales enabled in /var/lib/locales/supported.d/* (owned by Ubuntu
+	// language-pack-* packages) rather than editing package-owned files.
+	supported, err := readSupportedD(ctx, r)
+	if err != nil {
+		return err
+	}
+	for _, sf := range supported {
+		if enabledLocaleNames(sf.content)[want] {
+			if pkg := owningPackage(ctx, r, sf.path); pkg != "" {
+				return fmt.Errorf("locale %s is provided by package %s (%s); remove that package with a package step instead", name, pkg, sf.path)
+			}
+			return fmt.Errorf("locale %s is enabled in %s; remove it there instead", name, sf.path)
+		}
+	}
+
+	var updated string
+	var changed bool
+	var matched []string
+	if a.Exists {
+		updated, changed, matched = editLocaleGen(a.Content, name, true)
+	}
+	targets := map[string]bool{want: true}
+	for _, m := range matched {
+		targets[m] = true
+	}
+
+	// Refuse package-owned directories under /usr/lib/locale/ (such as
+	// locales-all) before making any changes.
+	dirs, err := listLocaleDirs(ctx, r)
+	if err != nil {
+		return err
+	}
+	var unownedDirs []string
+	for _, d := range dirs {
+		if !targets[NormalizeLocale(d)] || isBuiltinLocale(d) {
+			continue
+		}
+		if strings.ContainsAny(d, "/\r\n") || d == "." || d == ".." {
+			continue
+		}
+		dirPath := "/usr/lib/locale/" + d
+		if pkg := owningPackage(ctx, r, dirPath); pkg != "" {
+			return fmt.Errorf("locale %s is provided by package %s (%s); remove that package with a package step instead", name, pkg, dirPath)
+		}
+		unownedDirs = append(unownedDirs, dirPath)
+	}
+
+	archiveEntries, err := listLocaleArchive(ctx, r)
+	if err != nil {
+		return err
+	}
+	var toDelete []string
+	for _, e := range archiveEntries {
+		if targets[NormalizeLocale(e)] && !isBuiltinLocale(e) {
+			toDelete = append(toDelete, e)
+		}
+	}
+
+	if a.Exists && changed {
+		if err := file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: updated, Mode: mode, Owner: owner, Group: group}); err != nil {
+			return err
+		}
+	}
+	restore := func() {
+		if a.Exists && changed {
+			_ = file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: a.Content, Mode: mode, Owner: owner, Group: group})
+		}
+	}
+
+	if len(toDelete) > 0 {
+		quoted := make([]string, len(toDelete))
+		for i, e := range toDelete {
+			quoted[i] = ssh.Quote(e)
+		}
+		if err := check(r.Run(ctx, "localedef --delete-from-archive "+strings.Join(quoted, " "), nil)); err != nil {
+			restore()
+			return err
+		}
+	}
+	if len(unownedDirs) > 0 {
+		quoted := make([]string, len(unownedDirs))
+		for i, p := range unownedDirs {
+			quoted[i] = ssh.Quote(p)
+		}
+		if err := check(r.Run(ctx, "rm -rf -- "+strings.Join(quoted, " "), nil)); err != nil {
+			restore()
+			return err
+		}
+	}
+
+	have, err := ReadLocaleGen(ctx, r, name)
+	if err != nil {
+		restore()
+		return err
+	}
+	if have {
+		restore()
+		return fmt.Errorf("locale %s is still listed by locale -a after removal; it may be built in or provided by a package", name)
+	}
+	return nil
+}
+
+// unlistedArchiveLocales returns locale-archive entries that look like real
+// locales (not built-ins or bare locale.alias words) and aren't enabled in
+// localeGenContent or /var/lib/locales/supported.d/*. Used before a full
+// locale-gen rebuild on hosts whose locale-gen lacks --keep-existing.
+func unlistedArchiveLocales(ctx context.Context, r modules.Runner, localeGenContent string) ([]string, error) {
+	entries, err := listLocaleArchive(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	enabled := enabledLocaleNames(localeGenContent)
+	supported, err := readSupportedD(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	for _, sf := range supported {
+		for n := range enabledLocaleNames(sf.content) {
+			enabled[n] = true
+		}
+	}
+	var lost []string
+	for _, e := range entries {
+		if isBuiltinLocale(e) || !localeName.MatchString(e) {
+			continue
+		}
+		if !enabled[NormalizeLocale(e)] {
+			lost = append(lost, e)
+		}
+	}
+	return lost, nil
 }
 
 // ApplyLocale sets the system's LANG. A locale that isn't installed is

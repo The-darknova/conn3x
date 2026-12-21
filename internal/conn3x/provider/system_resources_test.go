@@ -4,11 +4,14 @@
 package provider
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/opentofu/opentofu/internal/providers"
+	"github.com/opentofu/opentofu/internal/tfdiags"
 )
 
 func objFor(schema providers.Schema, attrs map[string]cty.Value) cty.Value {
@@ -126,5 +129,36 @@ func TestLocaleGenPlan(t *testing.T) {
 	same := planLocaleGen(providers.PlanResourceChangeRequest{PriorState: prior, ProposedNewState: prior, Config: prior})
 	if !same.PlannedState.GetAttr("in_sync").RawEquals(cty.True) {
 		t.Fatal("unchanged and in sync must plan nothing")
+	}
+}
+
+// On the Red Hat family (no locale-gen), destroying a locale_gen step with
+// on_remove = "delete" warns and forgets the step rather than blocking destroy.
+func TestLocaleGenDestroyWithoutLocaleGenWarnsAndForgets(t *testing.T) {
+	rh := unitHost(t, (&unitScripts{}).
+		on("locale -a", "C\nC.utf8\nPOSIX\nde_DE.utf8\n").
+		on("command -v locale-gen", "").
+		answer)
+	schema := localeGenSchema()
+	prior := eosStep("conn3x_locale_gen", map[string]cty.Value{
+		"id":        cty.StringVal("127.0.0.1:locale_gen:de_DE.UTF-8"),
+		"name":      cty.StringVal("de_DE.UTF-8"),
+		"state":     cty.StringVal("present"),
+		"on_remove": cty.StringVal(onRemoveDelete),
+		"in_sync":   cty.True,
+	}, rh)
+	resp := applyLocaleGen(context.Background(), providers.ApplyResourceChangeRequest{
+		PriorState:   prior,
+		PlannedState: cty.NullVal(schema.Block.ImpliedType()),
+		Config:       cty.NullVal(schema.Block.ImpliedType()),
+	})
+	if resp.Diagnostics.HasErrors() {
+		t.Fatalf("destroy failed on Red Hat host: %v", resp.Diagnostics.Err())
+	}
+	if !resp.NewState.IsNull() {
+		t.Fatalf("NewState = %#v, want null", resp.NewState)
+	}
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity() != tfdiags.Warning || !strings.Contains(resp.Diagnostics[0].Description().Summary, "glibc-langpack-de") {
+		t.Fatalf("diagnostics = %v, want single warning naming glibc-langpack-de", resp.Diagnostics)
 	}
 }
