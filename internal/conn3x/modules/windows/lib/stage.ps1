@@ -29,6 +29,7 @@ function Invoke-Staged([string]$ext, [bool]$alone, [string]$what, [scriptblock]$
   $pkgs = $script:folder
   $here = $stage
   $sub = $null
+  $name = ''
   if ($alone) {
     # An EXE runs from a folder of its own, made new (FILE_CREATE) with only
     # these rules, so no handle anyone held on packages can add a DLL beside
@@ -54,8 +55,7 @@ function Invoke-Staged([string]$ext, [bool]$alone, [string]$what, [scriptblock]$
       # What a run that died left behind. A file another run still holds can't
       # be deleted, and stays. Only now: with a file of ours in it the folder
       # can't be turned into a junction, so its name still means this folder.
-      foreach ($f in [IO.Directory]::GetFiles($stage)) { if ($f -ne $file) { try { [IO.File]::Delete($f) } catch { } } }
-      foreach ($f in [IO.Directory]::GetDirectories($stage)) { if ($f -ne $here) { try { [IO.Directory]::Delete($f, $true) } catch { } } }
+      foreach ($n in [Conn3xFs]::List($pkgs)) { if ($n -ne $leaf -and $n -ne $name) { Clear-In $pkgs $n 2 } }
       if ($A.url) {
         Save-Download ([string]$A.url) $out ([long]$A.max_bytes) ([bool]$A.allow_http)
       } else {
@@ -92,4 +92,23 @@ function Invoke-Staged([string]$ext, [bool]$alone, [string]$what, [scriptblock]$
       } catch { }
     }
   }
+}
+
+# Clear-In deletes what's called $leaf in the open folder $in, through handles
+# only, never by a path, which a folder swapped for a junction after it was
+# listed would lead somewhere else. A file or a link goes, never what a link
+# points to. A folder goes once it's empty: what's in it, listed from its
+# handle, is cleared the same way, $depth levels down at most. Anything
+# deeper, or that can't be deleted, stays, and so does each folder above it.
+function Clear-In($in, [string]$leaf, [int]$depth) {
+  try {
+    $h = [Conn3xFs]::OpenIn($in, $leaf, 0x10081, 7, 1, 0, $null)
+    if (-not $h) { return }
+    try {
+      if ($depth -gt 0 -and ((Get-Info $h).Attributes -band 0x410) -eq 0x10) {
+        foreach ($n in [Conn3xFs]::List($h)) { Clear-In $h $n ($depth - 1) }
+      }
+      [Conn3xFs]::Remove($h)
+    } finally { $h.Dispose() }
+  } catch { }
 }
