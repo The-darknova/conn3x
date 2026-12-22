@@ -56,27 +56,54 @@ type UnitReader interface {
 // script runs in one drop, so there is no root-then-user window to race.
 //
 // runuser is in util-linux on every supported distro and runs the command
-// directly, so it works even for an account whose shell is nologin; su,
-// which goes through the login shell, is only a fallback. When Conn3x is
-// already connected as the user, neither is needed or available without
-// root, so the script runs as is.
+// directly, so it works even for an account whose shell is nologin; su is
+// only a fallback, and is given sh with -s for the same reason. When
+// Conn3x is already connected as the user, neither is needed or available
+// without root, so the script runs as is. sh, runuser and su are run by
+// their full path, as lookTool finds them, so the switch works on a host
+// that keeps them elsewhere, as NixOS and Guix do.
 //
 // The user's run starts from a clean environment: only userEnvKeep passes,
-// and PATH is reset to safePath. Otherwise the caller's LD_PRELOAD,
+// and PATH is reset to safePath, inside the script too, since su's PAM
+// session sets its own on Ubuntu. Otherwise the caller's LD_PRELOAD,
 // OPENSSL_CONF, GIT_SSH_COMMAND, CC or TMPDIR would load code into, or
 // steer, everything the user runs. A step's own environment, such as a
 // command's, is exported inside script, so it still arrives.
 func AsUser(user, script string) string {
 	q := ssh.Quote(user)
-	inner := ssh.Quote(script)
-	return callerEnvArgs("*", userEnvKeep) + fmt.Sprintf(`if [ "$(id -u)" = "$(id -u -- %[1]s 2>/dev/null)" ]; then
-  exec env "$@" PATH=%[3]s sh -c %[2]s
-elif command -v runuser >/dev/null 2>&1; then
-  exec env "$@" PATH=%[3]s runuser -u %[1]s -- sh -c %[2]s
-else
-  exec env "$@" PATH=%[3]s su -- %[1]s -c %[2]s
-fi`, q, inner, safePath)
+	inner := ssh.Quote("PATH=" + safePath + "; export PATH\n" + script)
+	return callerEnvArgs("*", userEnvKeep) + lookTool() + fmt.Sprintf(`sh=$(look sh) || { echo "sh is not installed" >&2; exit 1; }
+if [ "$(id -u)" = "$(id -u -- %[1]s 2>/dev/null)" ]; then
+  exec env "$@" PATH=%[3]s "$sh" -c %[2]s
+elif runuser=$(look runuser); then
+  exec env "$@" PATH=%[3]s "$runuser" -u %[1]s -- "$sh" -c %[2]s
+elif su=$(look su); then
+  exec env "$@" PATH=%[3]s "$su" -s "$sh" -- %[1]s -c %[2]s
+fi
+echo "neither runuser nor su is installed" >&2
+exit 1`, q, inner, safePath)
 }
+
+// lookTool is the shell function look, which prints the full path of the
+// executable file named $1 in toolPath or, failing that, the caller's
+// PATH, skipping relative directories. toolPath comes first so the
+// caller's PATH can't swap in its own sh; the caller's is only a fallback,
+// for hosts such as NixOS. command -v won't do: a busybox built standalone
+// answers with its own applets, and runs its own su for one.
+func lookTool() string {
+	return `look() {
+  p=` + toolPath + `:$PATH IFS=:
+  for d in $p; do
+    case $d in /*) [ -f "$d/$1" ] && [ -x "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; } ;; esac
+  done
+  return 1
+}
+`
+}
+
+// toolPath is where lookTool looks first. Tests hide the host's tools by
+// changing it.
+var toolPath = safePath
 
 // safePath is the PATH a run as another user gets: the system directories,
 // and /snap/bin, which Ubuntu puts on every session's PATH.
@@ -106,7 +133,8 @@ var userEnvKeep = "home|user|logname|shell|lang|language|lc-*|term|" +
 // can only name more variables to drop. If env, sed or tr is missing the
 // list can't be built, so it stops rather than run with the caller's.
 func WithoutCallerEnv(script, drop, keep string) string {
-	return callerEnvArgs(drop, keep) + `exec env "$@" sh -c ` + ssh.Quote(script) + "\n"
+	return callerEnvArgs(drop, keep) + lookTool() + `sh=$(look sh) || { echo "sh is not installed" >&2; exit 1; }
+exec env "$@" "$sh" -c ` + ssh.Quote(script) + "\n"
 }
 
 // callerEnvArgs is the shell that sets "$@" to env's -u options for the

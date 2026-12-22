@@ -16,10 +16,10 @@ import (
 // with - can't become an option to su, which would then stay root.
 func TestAsUserSuEndsOptions(t *testing.T) {
 	line := AsUser("app", "id -un")
-	if !strings.Contains(line, "su -- 'app' -c ") {
+	if !strings.Contains(line, `"$su" -s "$sh" -- 'app' -c `) {
 		t.Fatalf("su fallback doesn't pass -- before the user:\n%s", line)
 	}
-	if strings.Contains(line, "su 'app'") {
+	if strings.Contains(line, `"$sh" 'app'`) {
 		t.Fatalf("su fallback still takes the user without --:\n%s", line)
 	}
 }
@@ -137,7 +137,9 @@ func TestWithoutCallerNodeEnv(t *testing.T) {
 // Without env, sed or tr the list of names can't be built, so the wrapper
 // stops rather than run the script with the caller's environment. A
 // busybox built standalone, as Ubuntu's busybox-static is, finds them as
-// applets with no PATH at all; there the names must still be dropped.
+// applets with no PATH at all; there the names must still be dropped. The
+// script runs in the sh found on safePath, which isn't busybox, so it
+// lists its environment with export -p, not env.
 func TestWithoutCallerEnvFailsClosed(t *testing.T) {
 	for _, shell := range shells() {
 		bin := t.TempDir()
@@ -151,7 +153,7 @@ func TestWithoutCallerEnvFailsClosed(t *testing.T) {
 				return string(out), stderr.String(), err
 			}
 			if _, _, err := run("command -v " + tool); err == nil {
-				out, stderr, err := run(WithoutCallerPythonEnv("echo ran; env"))
+				out, stderr, err := run(WithoutCallerPythonEnv("echo ran; export -p"))
 				if err != nil || !strings.Contains(out, "ran") || strings.Contains(out, "PIPX_HOME=") || !strings.Contains(out, "PIP_INDEX_URL=") {
 					t.Errorf("%s with %s built in: err %v, out %q, stderr %q", shell, tool, err, out, stderr)
 				}
@@ -173,44 +175,149 @@ func TestWithoutCallerEnvFailsClosed(t *testing.T) {
 // build variables don't reach it, nor anything else off the allow-list,
 // PATH is the safe default, and the locale, proxies, certificates and pip
 // and npm index settings pass. What the script exports itself, as a
-// command step's environment is, still arrives. As root the run goes
-// through runuser to nobody too.
+// command step's environment is, still arrives. That holds whether the
+// run needs no switch, or goes through runuser or su. sh, runuser and su
+// come from safePath before the caller's PATH, and from the caller's PATH
+// when safePath has none, as on NixOS, and are run by that full path: the
+// fakes there run the command as the caller, and say they ran.
 func TestAsUserCleanEnv(t *testing.T) {
 	me, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := []string{me.Username}
-	if os.Getuid() == 0 {
-		if _, err := exec.LookPath("runuser"); err == nil {
-			users = append(users, "nobody")
+	checkAsUser(t, me.Username, os.Getenv("PATH"), me.Username, nil, nil)
+	checkAsUser(t, me.Username, toolBin(t), me.Username, nil, []string{"VIA_SH=1"})
+	hideTools(t)
+	checkAsUser(t, me.Username, toolBin(t), me.Username, []string{"VIA_SH=1"}, nil)
+	checkAsUser(t, "nobody", fakeSwitch(t, "runuser", `[ "$1 $2 $3" = "-u nobody --" ] || exit 9; shift 3`), me.Username, []string{"VIA=runuser", "VIA_SH=1"}, nil)
+	checkAsUser(t, "nobody", fakeSwitch(t, "su", `[ "$1 $3 $4 $5" = "-s -- nobody -c" ] || exit 9; set -- "$2" -c "$6"`), me.Username, []string{"VIA=su", "VIA_SH=1"}, nil)
+}
+
+// With neither runuser nor su, AsUser says so and fails, rather than run
+// the script as the caller.
+func TestAsUserNoSwitch(t *testing.T) {
+	hideTools(t)
+	cmd := exec.Command("sh", "-c", AsUser("nobody", "echo ran"))
+	cmd.Env = []string{"PATH=" + toolBin(t)}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil || strings.Contains(string(out), "ran") || !strings.Contains(stderr.String(), "neither runuser nor su is installed") {
+		t.Fatalf("err %v, out %q, stderr %q", err, out, stderr.String())
+	}
+}
+
+// WithoutCallerEnv runs the script with the sh look finds, by its full
+// path, not whichever sh env finds on PATH: here toolBin stands in for
+// safePath, and PATH has the host's sh.
+func TestWithoutCallerEnvFindsSh(t *testing.T) {
+	hideTools(t)
+	toolPath = toolBin(t)
+	cmd := exec.Command("sh", "-c", WithoutCallerPythonEnv("env"))
+	if out, err := cmd.Output(); err != nil || !strings.Contains("\n"+string(out), "\nVIA_SH=1\n") {
+		t.Fatalf("err %v, out %q", err, out)
+	}
+}
+
+// As root, the real runuser and su switch to nobody, su when runuser
+// isn't found, as on Alpine, and both start clean the same way.
+func TestAsUserCleanEnvAsRoot(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root to switch users")
+	}
+	if _, err := exec.LookPath("runuser"); err == nil {
+		checkAsUser(t, "nobody", os.Getenv("PATH"), "nobody", nil, nil)
+	}
+	hideTools(t)
+	checkAsUser(t, "nobody", toolBin(t, "su"), "nobody", []string{"VIA_SH=1"}, nil)
+}
+
+// hideTools has look skip safePath, so only what a test's PATH holds is
+// found.
+func hideTools(t *testing.T) {
+	toolPath = "/nonexistent"
+	t.Cleanup(func() { toolPath = safePath })
+}
+
+// toolBin is a directory holding what AsUser needs, and extra, and nothing
+// else, so runuser isn't found unless it's named. Its sh runs the host's
+// with VIA_SH=1 set. Others can reach it, so the user switched to can run
+// its sh.
+func toolBin(t *testing.T, extra ...string) string {
+	bin := t.TempDir()
+	for _, d := range []string{bin, filepath.Dir(bin)} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for _, u := range users {
-		t.Run(u, func(t *testing.T) {
-			wrap := func(s string) string { return AsUser(u, "export STEP_VAR='declared value'\n"+s) }
-			for _, shell := range shells() {
-				env := envRun(t, shell, append(os.Environ(), "STEP_VAR=caller", "PATH=/tmp/evil:"+os.Getenv("PATH")))(wrap("env"))
-				for _, want := range []string{"\nSTEP_VAR=declared value\n", "\nPATH=" + safePath + "\n"} {
-					if !strings.Contains(env, want) {
-						t.Errorf("%s: no %q:\n%s", shell, want, env)
-					}
-				}
-			}
-			checkEnv(t, wrap, []string{
-				"LD_PRELOAD=/nonexistent/x.so", "LD_LIBRARY_PATH=/tmp/l", "LD_AUDIT=/nonexistent/a.so", "OPENSSL_CONF=/tmp/o.cnf",
-				"OPENSSL_ENGINES=/tmp/e", "GIT_SSH_COMMAND=touch /tmp/pwned", "GIT_CONFIG_GLOBAL=/tmp/g", "CC=/tmp/cc", "CXX=/tmp/cxx",
-				"MAKEFLAGS=-j1", "TMPDIR=/tmp/t", "BASH_ENV=/tmp/b", "PYTHONPATH=/tmp/p", "PIPX_HOME=/tmp/x", "PIP_CACHE-DIR=/tmp/c", "PIP_A B=1",
-				"STEP_VAR=caller", "LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=http://p:3128", "HTTPS_PROXY=http://p:3128",
-				"no_proxy=localhost", "ALL_PROXY=socks5://p", "SSL_CERT_FILE=/etc/ca.pem", "REQUESTS_CA_BUNDLE=/etc/ca.pem",
-				"NODE_EXTRA_CA_CERTS=/etc/ca.pem", "PIP_INDEX_URL=https://mirror/simple", "PIP_CERT=/etc/ca.pem",
-				"npm_config_registry=https://mirror/", "PATH=/tmp/evil:" + os.Getenv("PATH"),
-			}, []string{"LD_PRELOAD=", "LD_LIBRARY_PATH=", "LD_AUDIT=", "OPENSSL_CONF=", "OPENSSL_ENGINES=", "GIT_SSH_COMMAND=",
-				"GIT_CONFIG_GLOBAL=", "CC=", "CXX=", "MAKEFLAGS=", "TMPDIR=", "BASH_ENV=", "PYTHONPATH=", "PIPX_HOME=", "PIP_CACHE-DIR=",
-				"PIP_A B=", "STEP_VAR=caller", "PATH=/tmp/evil"},
-				[]string{"LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=", "HTTPS_PROXY=", "no_proxy=",
-					"ALL_PROXY=", "SSL_CERT_FILE=", "REQUESTS_CA_BUNDLE=", "NODE_EXTRA_CA_CERTS=", "PIP_INDEX_URL=", "PIP_CERT=",
-					"npm_config_registry="})
-		})
+	for _, tool := range append([]string{"sh", "env", "sed", "tr", "id"}, extra...) {
+		p, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool == "sh" {
+			err = os.WriteFile(filepath.Join(bin, tool), []byte("#!"+p+"\nVIA_SH=1 exec "+p+" \"$@\"\n"), 0o755)
+		} else {
+			err = os.Symlink(p, filepath.Join(bin, tool))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
+	return bin
+}
+
+// fakeSwitch is a toolBin with a runuser or su of its own, which checks
+// its arguments with check, which leaves the command in "$@", then runs it
+// with VIA set to its name.
+func fakeSwitch(t *testing.T, name, check string) string {
+	bin := toolBin(t)
+	script := "#!/bin/sh\n" + check + "\nVIA=" + name + " exec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// checkAsUser runs AsUser(u, ...) with the caller's PATH set to path, with
+// /tmp/evil in front, and checks it ran as runAs with each of has set and
+// none of hasnt, and started clean. What must be gone is the caller's
+// value, not the name: su's PAM session sets what /etc/environment says,
+// and GitHub's Ubuntu runner sets PIPX_HOME there.
+func checkAsUser(t *testing.T, u, path, runAs string, has, hasnt []string) {
+	t.Helper()
+	wrap := func(s string) string { return AsUser(u, "export STEP_VAR='declared value'\n"+s) }
+	evil := "PATH=/tmp/evil:" + path
+	for _, shell := range shells() {
+		env := envRun(t, shell, append(os.Environ(), "STEP_VAR=caller", evil))(wrap("env; id -un"))
+		want := []string{"\nSTEP_VAR=declared value\n", "\nPATH=" + safePath + "\n", "\n" + runAs + "\n"}
+		for _, h := range has {
+			want = append(want, "\n"+h+"\n")
+		}
+		for _, w := range want {
+			if !strings.Contains(env, w) {
+				t.Errorf("%s as %s: no %q:\n%s", shell, u, w, env)
+			}
+		}
+		for _, h := range hasnt {
+			if strings.Contains(env, "\n"+h+"\n") {
+				t.Errorf("%s as %s: %q set:\n%s", shell, u, h, env)
+			}
+		}
+	}
+	checkEnv(t, wrap, []string{
+		"LD_PRELOAD=/nonexistent/x.so", "LD_LIBRARY_PATH=/tmp/l", "LD_AUDIT=/nonexistent/a.so", "OPENSSL_CONF=/tmp/o.cnf",
+		"OPENSSL_ENGINES=/tmp/e", "GIT_SSH_COMMAND=touch /tmp/pwned", "GIT_CONFIG_GLOBAL=/tmp/g", "CC=/tmp/cc", "CXX=/tmp/cxx",
+		"MAKEFLAGS=-j1", "TMPDIR=/tmp/t", "BASH_ENV=/tmp/b", "PYTHONPATH=/tmp/p", "PIPX_HOME=/tmp/x", "PIP_CACHE-DIR=/tmp/c", "PIP_A B=1",
+		"STEP_VAR=caller", "LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=http://p:3128", "HTTPS_PROXY=http://p:3128",
+		"no_proxy=localhost", "ALL_PROXY=socks5://p", "SSL_CERT_FILE=/etc/ca.pem", "REQUESTS_CA_BUNDLE=/etc/ca.pem",
+		"NODE_EXTRA_CA_CERTS=/etc/ca.pem", "PIP_INDEX_URL=https://mirror/simple", "PIP_CERT=/etc/ca.pem",
+		"npm_config_registry=https://mirror/", evil,
+	}, []string{"LD_PRELOAD=/nonexistent/x.so", "LD_LIBRARY_PATH=/tmp/l", "LD_AUDIT=/nonexistent/a.so", "OPENSSL_CONF=/tmp/o.cnf",
+		"OPENSSL_ENGINES=/tmp/e", "GIT_SSH_COMMAND=touch /tmp/pwned", "GIT_CONFIG_GLOBAL=/tmp/g", "CC=/tmp/cc", "CXX=/tmp/cxx",
+		"MAKEFLAGS=-j1", "TMPDIR=/tmp/t", "BASH_ENV=/tmp/b", "PYTHONPATH=/tmp/p", "PIPX_HOME=/tmp/x", "PIP_CACHE-DIR=/tmp/c",
+		"PIP_A B=1", "STEP_VAR=caller", "PATH=/tmp/evil"},
+		[]string{"LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=", "HTTPS_PROXY=", "no_proxy=",
+			"ALL_PROXY=", "SSL_CERT_FILE=", "REQUESTS_CA_BUNDLE=", "NODE_EXTRA_CA_CERTS=", "PIP_INDEX_URL=", "PIP_CERT=",
+			"npm_config_registry="})
 }
