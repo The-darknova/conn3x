@@ -170,27 +170,43 @@ func readFileString(t *testing.T, p string) string {
 // TestApplyLocaleBuildsOnlyThatLocale guards #2272: a bare locale-gen
 // deletes every compiled locale /etc/locale.gen doesn't list.
 func TestApplyLocaleBuildsOnlyThatLocale(t *testing.T) {
-	h := &sysctlHost{}
+	h := &localeGenHost{
+		locales:    []string{"C", "C.utf8", "POSIX"},
+		localeGen:  "/usr/sbin/locale-gen",
+		fileExists: true,
+	}
 	if err := ApplyLocale(context.Background(), h, "sr_RS.UTF-8@latin"); err != nil {
 		t.Fatal(err)
 	}
-	script := h.ran[0]
-	if !strings.Contains(script, "\nwant='sr_RS.UTF-8@latin'\n") {
-		t.Fatalf("locale not quoted into the script:\n%s", script)
+	var buildScript string
+	for _, cmd := range h.ran {
+		if strings.Contains(cmd, "%!") {
+			t.Fatalf("format error in script:\n%s", cmd)
+		}
+		if regexp.MustCompile(`(?m)^\s*locale-gen\b`).MatchString(cmd) {
+			t.Fatalf("script still runs locale-gen:\n%s", cmd)
+		}
+		if strings.Contains(cmd, "localedef -i ") {
+			buildScript = cmd
+		}
 	}
-	if !strings.Contains(script, `localedef -i "$input" -c -f "$charset" ${alias:+-A "$alias"} "$want"`) {
-		t.Fatalf("no localedef for just the one locale:\n%s", script)
+	if buildScript == "" {
+		t.Fatalf("no localedef build script ran: %v", h.ran)
 	}
-	if !strings.Contains(script, `if [ -z "$charset" ]; then`) {
-		t.Fatalf("a locale.gen line with no charset must fail, not build as ASCII:\n%s", script)
+	if !strings.Contains(buildScript, "\nwant='sr_RS.UTF-8@latin'\n") {
+		t.Fatalf("locale not quoted into the script:\n%s", buildScript)
 	}
-	if regexp.MustCompile(`(?m)^\s*locale-gen\s*(>|$)`).MatchString(script) {
-		t.Fatalf("script still runs a bare locale-gen:\n%s", script)
+	if !strings.Contains(buildScript, "charset='UTF-8'") {
+		t.Fatalf("charset not quoted into the script:\n%s", buildScript)
 	}
-	if strings.Contains(script, "%!") {
-		t.Fatalf("format error in script:\n%s", script)
+	if !strings.Contains(buildScript, `localedef -i "$input" -c -f "$charset" ${alias:+-A "$alias"} "$want"`) {
+		t.Fatalf("no localedef for just the one locale:\n%s", buildScript)
 	}
-	if ApplyLocale(context.Background(), h, "de_DE.UTF-8'; rm -rf /'") == nil || len(h.ran) != 1 {
+	if !strings.Contains(buildScript, "I18NPATH=") || !strings.Contains(buildScript, "/usr/local/share/i18n/locales") {
+		t.Fatalf("missing I18NPATH or /usr/local/share/i18n/locales lookup:\n%s", buildScript)
+	}
+	ranBefore := len(h.ran)
+	if ApplyLocale(context.Background(), h, "de_DE.UTF-8'; rm -rf /'") == nil || len(h.ran) != ranBefore {
 		t.Fatal("an unsafe locale name reached the host")
 	}
 }
@@ -289,7 +305,6 @@ type localeGenHost struct {
 	supportedD  map[string]string // path -> content
 	pkgOwners   map[string]string // path -> package name
 	localeGen   string            // empty simulates Red Hat (no locale-gen)
-	keepFlag    bool              // locale-gen supports --keep-existing
 	symlink     bool
 	fileExists  bool
 	fileContent string
@@ -325,9 +340,20 @@ func (h *localeGenHost) Run(_ context.Context, cmd string, stdin []byte) (ssh.Re
 			return ssh.Result{}, nil
 		}
 		return ssh.Result{Stdout: []byte(h.localeGen + "\n")}, nil
-	case strings.Contains(cmd, "--keep-existing") && strings.HasPrefix(cmd, "grep "):
-		if h.keepFlag {
-			return ssh.Result{Stdout: []byte("yes\n")}, nil
+	case strings.Contains(cmd, "localedef -i "):
+		if h.ignoreGen {
+			return ssh.Result{}, nil
+		}
+		for _, line := range strings.Split(cmd, "\n") {
+			if raw, ok := strings.CutPrefix(line, "want="); ok {
+				name := NormalizeLocale(strings.Trim(raw, "'"))
+				if !slices.Contains(h.archive, name) {
+					h.archive = append(h.archive, name)
+				}
+				if !slices.Contains(h.locales, name) {
+					h.locales = append(h.locales, name)
+				}
+			}
 		}
 		return ssh.Result{}, nil
 	case strings.Contains(cmd, supportedDFileMarker):
@@ -397,39 +423,6 @@ func (h *localeGenHost) Run(_ context.Context, cmd string, stdin []byte) (ssh.Re
 		h.fileExists = false
 		h.fileContent = ""
 		return ssh.Result{}, nil
-	case strings.HasPrefix(cmd, "locale-gen"):
-		if h.ignoreGen {
-			return ssh.Result{}, nil
-		}
-		keep := strings.Contains(cmd, "--keep-existing")
-		var nextArchive []string
-		if keep {
-			nextArchive = append(nextArchive, h.archive...)
-		}
-		add := func(n string) {
-			if !slices.Contains(nextArchive, n) {
-				nextArchive = append(nextArchive, n)
-			}
-		}
-		if h.fileExists {
-			for n := range enabledLocaleNames(h.fileContent) {
-				add(n)
-			}
-		}
-		h.archive = nextArchive
-		nextLocales := []string{"C", "C.utf8", "POSIX"}
-		for _, d := range h.localeDirs {
-			if !slices.Contains(nextLocales, d) {
-				nextLocales = append(nextLocales, d)
-			}
-		}
-		for _, e := range h.archive {
-			if !slices.Contains(nextLocales, e) {
-				nextLocales = append(nextLocales, e)
-			}
-		}
-		h.locales = nextLocales
-		return ssh.Result{}, nil
 	}
 	return ssh.Result{}, nil
 }
@@ -457,12 +450,11 @@ func TestApplyLocaleGen(t *testing.T) {
 		}
 	})
 
-	t.Run("debian generates with keep-existing and removes only target", func(t *testing.T) {
+	t.Run("debian builds single locale with localedef and removes only target", func(t *testing.T) {
 		h := &localeGenHost{
 			locales:     []string{"C", "C.utf8", "POSIX", "en_US.utf8"},
 			archive:     []string{"en_US.utf8"},
 			localeGen:   "/usr/sbin/locale-gen",
-			keepFlag:    true,
 			fileExists:  true,
 			fileContent: "# de_DE.UTF-8 UTF-8\n",
 		}
@@ -494,7 +486,6 @@ func TestApplyLocaleGen(t *testing.T) {
 			locales:     []string{"C", "C.utf8", "POSIX", "de_DE", "de_DE.iso88591", "de_DE.utf8"},
 			archive:     []string{"de_DE", "de_DE.iso88591", "de_DE.utf8"},
 			localeGen:   "/usr/sbin/locale-gen",
-			keepFlag:    true,
 			fileExists:  true,
 			fileContent: "de_DE ISO-8859-1\nde_DE.UTF-8 UTF-8\n",
 		}
@@ -519,7 +510,6 @@ func TestApplyLocaleGen(t *testing.T) {
 			supportedD:  map[string]string{"/var/lib/locales/supported.d/de": "de_AT.UTF-8 UTF-8\nde_BE.UTF-8 UTF-8\n"},
 			pkgOwners:   map[string]string{"/var/lib/locales/supported.d/de": "language-pack-de-base"},
 			localeGen:   "/usr/sbin/locale-gen",
-			keepFlag:    true,
 			fileExists:  true,
 			fileContent: "# de_AT.UTF-8 UTF-8\n",
 		}
@@ -541,7 +531,6 @@ func TestApplyLocaleGen(t *testing.T) {
 			localeDirs: []string{"C.utf8", "de_BE.utf8"},
 			pkgOwners:  map[string]string{"/usr/lib/locale/de_BE.utf8": "locales-all"},
 			localeGen:  "/usr/sbin/locale-gen",
-			keepFlag:   true,
 			fileExists: true,
 		}
 		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_BE.UTF-8", Absent: true})
@@ -553,22 +542,25 @@ func TestApplyLocaleGen(t *testing.T) {
 		}
 	})
 
-	t.Run("present without keep-existing refuses when unlisted archive locale would be wiped", func(t *testing.T) {
-		const orig = "# de_DE.UTF-8 UTF-8\n"
+	t.Run("present refuses /etc/locale.gen line with no charset", func(t *testing.T) {
+		const orig = "de_DE.UTF-8\n"
 		h := &localeGenHost{
-			locales:     []string{"C", "C.utf8", "POSIX", "en_US.utf8"},
-			archive:     []string{"en_US.utf8"},
-			localeGen:   "/usr/bin/locale-gen",
-			keepFlag:    false,
+			locales:     []string{"C", "C.utf8", "POSIX"},
+			localeGen:   "/usr/sbin/locale-gen",
 			fileExists:  true,
 			fileContent: orig,
 		}
 		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8"})
-		if err == nil || !strings.Contains(err.Error(), "en_US.utf8") {
-			t.Fatalf("err = %v, want refusal naming en_US.utf8", err)
+		if err == nil || !strings.Contains(err.Error(), "de_DE.UTF-8") || !strings.Contains(err.Error(), "no charset") {
+			t.Fatalf("err = %v, want refusal naming de_DE.UTF-8 with no charset", err)
+		}
+		for _, cmd := range h.ran {
+			if strings.Contains(cmd, "localedef -i ") {
+				t.Fatalf("ran localedef for line with no charset: %s", cmd)
+			}
 		}
 		if h.fileContent != orig {
-			t.Fatalf("/etc/locale.gen not restored: %q", h.fileContent)
+			t.Fatalf("/etc/locale.gen modified: %q", h.fileContent)
 		}
 	})
 
@@ -601,7 +593,6 @@ func TestApplyLocaleGen(t *testing.T) {
 		h := &localeGenHost{
 			locales:     []string{"C", "C.utf8", "POSIX"},
 			localeGen:   "/usr/sbin/locale-gen",
-			keepFlag:    true,
 			fileExists:  true,
 			fileContent: orig,
 			ignoreGen:   true,
