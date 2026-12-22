@@ -5,12 +5,15 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/opentofu/opentofu/internal/configs/configschema"
+	"github.com/opentofu/opentofu/internal/conn3x/modules"
 	"github.com/opentofu/opentofu/internal/conn3x/modules/account"
+	"github.com/opentofu/opentofu/internal/conn3x/modules/pip"
 	"github.com/opentofu/opentofu/internal/conn3x/modules/pipx"
 	"github.com/opentofu/opentofu/internal/providers"
 	"github.com/opentofu/opentofu/internal/tfdiags"
@@ -51,7 +54,12 @@ func validatePipx(cfg cty.Value) tfdiags.Diagnostics {
 	diags = diags.Append(validateOnRemove(cfg))
 	d := desiredPipx(cfg)
 	if err := d.Validate(); err != nil {
-		diags = diags.Append(attrError("name", err.Error()))
+		attr := "name"
+		var ve *pip.ValidationError
+		if errors.As(err, &ve) {
+			attr = ve.Attribute
+		}
+		diags = diags.Append(attrError(attr, err.Error()))
 	}
 	if d.User != "" {
 		if err := (account.UserSpec{Name: d.User}).Validate(); err != nil {
@@ -173,7 +181,12 @@ func applyPipx(ctx context.Context, req providers.ApplyResourceChangeRequest) pr
 	}
 	// One user's pipx steps take turns: they share its venvs and shared
 	// pip, and a for_each runs them together.
-	defer lockHost(h, "pipx\x00"+d.User)()
+	key, err := pipxLockKey(ctx, h, d)
+	if err != nil {
+		resp.Diagnostics = resp.Diagnostics.Append(fmt.Errorf("pipx package %s: %w", d.Name, err))
+		return resp
+	}
+	defer lockHost(h, key)()
 	if err := pipx.Apply(ctx, h, d); err != nil {
 		resp.Diagnostics = resp.Diagnostics.Append(fmt.Errorf("pipx package %s: %w", d.Name, err))
 		return resp
@@ -192,4 +205,11 @@ func applyPipx(ctx context.Context, req providers.ApplyResourceChangeRequest) pr
 	}
 	resp.NewState = pipxState(req.PlannedState, a)
 	return resp
+}
+
+// pipxLockKey names the pipx a step works on by its resolved owner, so an
+// unset user and the login's own name take the same lock.
+func pipxLockKey(ctx context.Context, r modules.Runner, d pipx.Desired) (string, error) {
+	owner, err := pipx.Owner(ctx, r, d)
+	return "pipx\x00" + owner, err
 }
