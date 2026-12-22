@@ -4,6 +4,8 @@
 package modules
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"os/user"
@@ -279,6 +281,49 @@ func fakeSwitch(t *testing.T, name, check string) string {
 	return bin
 }
 
+// look skips relative PATH entries, directories named like the tool, and
+// non-executable regular files named like the tool, picking the first
+// executable regular file in an absolute directory.
+func TestLookToolSkipsInvalidEntries(t *testing.T) {
+	hideTools(t)
+	work := t.TempDir()
+	relDir := "relbin"
+	dirEntry := filepath.Join(work, "dirbin")
+	noExecDir := filepath.Join(work, "noexecbin")
+	realDir := filepath.Join(work, "realbin")
+
+	for _, d := range []string{filepath.Join(work, relDir), filepath.Join(dirEntry, "mytool"), noExecDir, realDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, relDir, "mytool"), []byte("#!/bin/sh\necho rel\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noExecDir, "mytool"), []byte("#!/bin/sh\necho noexec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(realDir, "mytool")
+	if err := os.WriteFile(want, []byte("#!/bin/sh\necho real\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pathEnv := strings.Join([]string{relDir, dirEntry, noExecDir, realDir}, ":")
+	for _, shell := range shells() {
+		cmd := exec.Command(shell[0], append(shell[1:], "-c", lookTool()+"look mytool")...)
+		cmd.Dir = work
+		cmd.Env = []string{"PATH=" + pathEnv}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Errorf("%s: look mytool failed: %v", shell, err)
+			continue
+		}
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Errorf("%s: look mytool = %q, want %q", shell, got, want)
+		}
+	}
+}
+
 // checkAsUser runs AsUser(u, ...) with the caller's PATH set to path, with
 // /tmp/evil in front, and checks it ran as runAs with each of has set and
 // none of hasnt, and started clean. What must be gone is the caller's
@@ -286,10 +331,42 @@ func fakeSwitch(t *testing.T, name, check string) string {
 // and GitHub's Ubuntu runner sets PIPX_HOME there.
 func checkAsUser(t *testing.T, u, path, runAs string, has, hasnt []string) {
 	t.Helper()
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	token := hex.EncodeToString(buf[:])
 	wrap := func(s string) string { return AsUser(u, "export STEP_VAR='declared value'\n"+s) }
-	evil := "PATH=/tmp/evil:" + path
+	evil := "PATH=/tmp/evil-" + token + ":" + path
+	dropped := []string{
+		"LD_PRELOAD=/nonexistent/" + token + ".so",
+		"LD_LIBRARY_PATH=/tmp/l-" + token,
+		"LD_AUDIT=/nonexistent/a-" + token + ".so",
+		"OPENSSL_CONF=/tmp/o-" + token + ".cnf",
+		"OPENSSL_ENGINES=/tmp/e-" + token,
+		"GIT_SSH_COMMAND=touch /tmp/pwned-" + token,
+		"GIT_CONFIG_GLOBAL=/tmp/g-" + token,
+		"CC=/tmp/cc-" + token,
+		"CXX=/tmp/cxx-" + token,
+		"MAKEFLAGS=-j1-" + token,
+		"TMPDIR=/tmp/t-" + token,
+		"BASH_ENV=/tmp/b-" + token,
+		"PYTHONPATH=/tmp/p-" + token,
+		"PIPX_HOME=/tmp/x-" + token,
+		"PIP_CACHE-DIR=/tmp/c-" + token,
+		"PIP_A B=1-" + token,
+		"STEP_VAR=caller-" + token,
+	}
+	kept := []string{
+		"LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=http://p:3128", "HTTPS_PROXY=http://p:3128",
+		"no_proxy=localhost", "ALL_PROXY=socks5://p", "SSL_CERT_FILE=/etc/ca.pem", "REQUESTS_CA_BUNDLE=/etc/ca.pem",
+		"NODE_EXTRA_CA_CERTS=/etc/ca.pem", "PIP_INDEX_URL=https://mirror/simple", "PIP_CERT=/etc/ca.pem",
+		"npm_config_registry=https://mirror/",
+	}
+	environ := append(append([]string{}, dropped...), kept...)
+	environ = append(environ, evil)
 	for _, shell := range shells() {
-		env := envRun(t, shell, append(os.Environ(), "STEP_VAR=caller", evil))(wrap("env; id -un"))
+		env := envRun(t, shell, append(os.Environ(), environ...))(wrap("env; id -un"))
 		want := []string{"\nSTEP_VAR=declared value\n", "\nPATH=" + safePath + "\n", "\n" + runAs + "\n"}
 		for _, h := range has {
 			want = append(want, "\n"+h+"\n")
@@ -304,19 +381,11 @@ func checkAsUser(t *testing.T, u, path, runAs string, has, hasnt []string) {
 				t.Errorf("%s as %s: %q set:\n%s", shell, u, h, env)
 			}
 		}
+		if strings.Contains(env, token) {
+			t.Errorf("%s as %s: caller env token %q leaked:\n%s", shell, u, token, env)
+		}
 	}
-	checkEnv(t, wrap, []string{
-		"LD_PRELOAD=/nonexistent/x.so", "LD_LIBRARY_PATH=/tmp/l", "LD_AUDIT=/nonexistent/a.so", "OPENSSL_CONF=/tmp/o.cnf",
-		"OPENSSL_ENGINES=/tmp/e", "GIT_SSH_COMMAND=touch /tmp/pwned", "GIT_CONFIG_GLOBAL=/tmp/g", "CC=/tmp/cc", "CXX=/tmp/cxx",
-		"MAKEFLAGS=-j1", "TMPDIR=/tmp/t", "BASH_ENV=/tmp/b", "PYTHONPATH=/tmp/p", "PIPX_HOME=/tmp/x", "PIP_CACHE-DIR=/tmp/c", "PIP_A B=1",
-		"STEP_VAR=caller", "LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=http://p:3128", "HTTPS_PROXY=http://p:3128",
-		"no_proxy=localhost", "ALL_PROXY=socks5://p", "SSL_CERT_FILE=/etc/ca.pem", "REQUESTS_CA_BUNDLE=/etc/ca.pem",
-		"NODE_EXTRA_CA_CERTS=/etc/ca.pem", "PIP_INDEX_URL=https://mirror/simple", "PIP_CERT=/etc/ca.pem",
-		"npm_config_registry=https://mirror/", evil,
-	}, []string{"LD_PRELOAD=/nonexistent/x.so", "LD_LIBRARY_PATH=/tmp/l", "LD_AUDIT=/nonexistent/a.so", "OPENSSL_CONF=/tmp/o.cnf",
-		"OPENSSL_ENGINES=/tmp/e", "GIT_SSH_COMMAND=touch /tmp/pwned", "GIT_CONFIG_GLOBAL=/tmp/g", "CC=/tmp/cc", "CXX=/tmp/cxx",
-		"MAKEFLAGS=-j1", "TMPDIR=/tmp/t", "BASH_ENV=/tmp/b", "PYTHONPATH=/tmp/p", "PIPX_HOME=/tmp/x", "PIP_CACHE-DIR=/tmp/c",
-		"PIP_A B=1", "STEP_VAR=caller", "PATH=/tmp/evil"},
+	checkEnv(t, wrap, environ, append(append([]string{}, dropped...), "PATH=/tmp/evil-"+token),
 		[]string{"LANG=C.UTF-8", "LC_ALL=C", "TERM=dumb", "http_proxy=", "HTTPS_PROXY=", "no_proxy=",
 			"ALL_PROXY=", "SSL_CERT_FILE=", "REQUESTS_CA_BUNDLE=", "NODE_EXTRA_CA_CERTS=", "PIP_INDEX_URL=", "PIP_CERT=",
 			"npm_config_registry="})
