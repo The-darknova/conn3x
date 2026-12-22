@@ -55,7 +55,8 @@ func attempts(t *testing.T, log string) []string {
 
 func startCommands(h *testHost) (out []string) {
 	for _, c := range h.Commands() {
-		if strings.HasPrefix(c, "LC_ALL=C exec sudo -S -p 'conn3x-sudo-") {
+		// Become.Run's prompted sudo starts the same way; only the agent's sets CONN3X_STEP_PATH.
+		if strings.HasPrefix(c, "LC_ALL=C exec sudo -k -S -p 'conn3x-sudo-") && strings.Contains(c, "CONN3X_STEP_PATH") {
 			out = append(out, c)
 		}
 	}
@@ -83,6 +84,11 @@ func TestBecomeAgentNoPassword(t *testing.T) {
 	if got := attempts(t, log); len(got) != 0 {
 		t.Fatalf("sudo was sent %d password lines", len(got))
 	}
+	// The fake sudo, like sudo without secure_path, passes the login
+	// user's PATH through; steps must get RootPath instead.
+	if res, err := a.Run(ctx, `printf %s "$PATH"`, nil); err != nil || string(res.Stdout) != ssh.RootPath {
+		t.Fatalf("steps ran with PATH %q, %v; want %q", res.Stdout, err, ssh.RootPath)
+	}
 }
 
 func TestBecomeAgentPassword(t *testing.T) {
@@ -101,6 +107,9 @@ func TestBecomeAgentPassword(t *testing.T) {
 	if got := startCommands(h); len(got) != 1 {
 		t.Fatalf("started %d agents through sudo, want 1", len(got))
 	}
+	if res, err := a.Run(ctx, `printf %s "$PATH"`, nil); err != nil || string(res.Stdout) != ssh.RootPath {
+		t.Fatalf("steps ran with PATH %q, %v; want %q", res.Stdout, err, ssh.RootPath)
+	}
 	// sudo read the password and nothing else, once per sudo it ran.
 	lines := attempts(t, log)
 	if len(lines) == 0 {
@@ -110,6 +119,23 @@ func TestBecomeAgentPassword(t *testing.T) {
 		if line != "s3cret" {
 			t.Fatalf("sudo read a line that is not the password")
 		}
+	}
+}
+
+// Starting the root agent must not leave sudo credentials cached for the
+// login user's other sessions.
+func TestBecomeAgentLeavesNoCachedCredentials(t *testing.T) {
+	h, _ := becomeHost(t, "password:s3cret")
+	cache := filepath.Join(t.TempDir(), "timestamp")
+	h.Env = append(h.Env, "FAKE_SUDO_CACHE="+cache)
+	c := dialServer(t, h.Server)
+	a, err := Attach(ctx, c, Options{Upload: true, Version: testVersion, Payload: agentPayload(t), Become: &ssh.Become{Client: c, Password: []byte("s3cret")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if _, err := os.Stat(cache); err == nil {
+		t.Fatal("sudo credentials were cached")
 	}
 }
 
@@ -246,6 +272,9 @@ func TestBecomeAgentDoas(t *testing.T) {
 	}
 	if started != 1 {
 		t.Fatalf("started %d agents through doas, want 1", started)
+	}
+	if res, err := a.Run(ctx, `printf %s "$PATH"`, nil); err != nil || string(res.Stdout) != ssh.RootPath {
+		t.Fatalf("steps ran with PATH %q, %v; want %q", res.Stdout, err, ssh.RootPath)
 	}
 }
 
