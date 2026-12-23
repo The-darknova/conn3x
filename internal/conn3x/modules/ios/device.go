@@ -152,6 +152,21 @@ func withoutBanners(out string) string {
 	return strings.Join(kept, "\n")
 }
 
+// sessionError matches the other way IOS refuses a configuration line,
+// "ERROR: Can not have both a user password and a user secret". Only at
+// the start of a line: what a session echoes starts with the prompt, and
+// a line under a block, such as "description ERROR: x", is indented.
+var sessionError = regexp.MustCompile(`(?m)^(ERROR:.*\S)\s*$`)
+
+// sessionErrors are the refusals in a configuration session's output.
+func sessionErrors(out string) []string {
+	errs := cliErrors(out)
+	for _, m := range sessionError.FindAllStringSubmatch(out, -1) {
+		errs = append(errs, m[1])
+	}
+	return errs
+}
+
 func containsAny(s string, subs []string) bool {
 	for _, sub := range subs {
 		if strings.Contains(s, sub) {
@@ -296,15 +311,27 @@ func (e NotLiveError) Unwrap() error { return e.Err }
 func session(cmds []string) []string {
 	minutes := int(RevertAfter / time.Minute)
 	lines := []string{fmt.Sprintf("configure terminal revert timer %d", minutes)}
+	inEntry := false // at a pubkey-chain entry's prompt, conf-ssh-pubkey-user
 	for i, c := range cmds {
 		if i > 0 && !strings.HasPrefix(c, " ") {
 			lines = append(lines, "end", "configure terminal")
+			inEntry = false
+		}
+		if inEntry && strings.HasPrefix(c, " no username ") {
+			// Back to conf-ssh-pubkey first: typed at an entry's prompt, a
+			// line IOS doesn't know there can fall through to global
+			// configuration, where "no username" drops the account.
+			lines = append(lines, " exit")
+			inEntry = false
 		}
 		lines = append(lines, c)
+		inEntry = inEntry || strings.HasPrefix(c, " username ")
 		if strings.HasPrefix(c, "no username ") {
-			// IOS XE can ask "Do you want to continue? [confirm]" before it
-			// drops an account, and would take the next line as the answer.
-			// A blank line confirms it, and does nothing where IOS doesn't ask.
+			// IOS XE asks "Do you want to continue? [confirm]" before it
+			// drops an account (IOL-XE 26.02.1), and would take the next
+			// line as the answer. A blank line confirms it. Only at global
+			// configuration: removing a pubkey-chain entry asks nothing, and
+			// IOS takes a blank line at any configuration prompt as nothing.
 			lines = append(lines, "")
 		}
 	}
@@ -336,8 +363,8 @@ func Apply(ctx context.Context, d Device, reconnect func(context.Context) (Devic
 	if !strings.Contains(out, "Backing up current running config") {
 		return diff, NotLiveError{fmt.Errorf("IOS didn't start the revert timer: %s", lastLines(out, 5))}
 	}
-	if errs := cliErrors(out); errs != nil {
-		why := fmt.Errorf("the device refused the change: %s", strings.Join(errs, "; "))
+	if errs := sessionErrors(out); errs != nil {
+		why := fmt.Errorf("the device refused the change: %s", Mask(strings.Join(errs, "; ")))
 		back, rerr := run(ctx, d, "", script("configure revert now"))
 		if rerr == nil && strings.Contains(back, "Rollback Done") {
 			return diff, NotLiveError{why}
@@ -357,7 +384,7 @@ func Apply(ctx context.Context, d Device, reconnect func(context.Context) (Devic
 		if c, ok := fresh.(interface{ Close() error }); ok {
 			_ = c.Close()
 		}
-		if err == nil && (cliErrors(out) != nil || !strings.Contains(out, noneWaiting)) {
+		if err == nil && (sessionErrors(out) != nil || !strings.Contains(out, noneWaiting)) {
 			err = fmt.Errorf("the confirm wasn't taken: %s", lastLines(out, 5))
 		}
 	}
@@ -370,10 +397,12 @@ func Apply(ctx context.Context, d Device, reconnect func(context.Context) (Devic
 	return diff, nil
 }
 
+// lastLines is the end of what the device said, for an error, with its
+// secrets masked: a session echoes the lines it was sent.
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return strings.Join(lines, " | ")
+	return Mask(strings.Join(lines, " | "))
 }
