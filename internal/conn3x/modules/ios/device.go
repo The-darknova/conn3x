@@ -115,6 +115,43 @@ func cliErrors(out string) []string {
 	return errs
 }
 
+// bannerStart is a banner as show running-config prints it, at the start
+// of a line: "banner motd ^C", the text, then "^C". IOS shows whatever
+// delimiter was typed as ^C there, so no other delimiter is taken.
+var bannerStart = regexp.MustCompile(`^banner (?:motd|exec|login|incoming|slip-ppp) \^C(.*)$`)
+
+// withoutBanners drops banner blocks from show output, so a banner line
+// starting with % isn't read as a refusal. Only Show uses it: a session's
+// transcript echoes typed lines and the login banner, where a line that
+// looks like a banner could hide a real refusal. A banner that never closes
+// is kept whole: better a false refusal than a real one missed.
+func withoutBanners(out string) string {
+	lines := strings.Split(strings.ReplaceAll(out, "\r", ""), "\n")
+	var kept []string
+	for i := 0; i < len(lines); i++ {
+		m := bannerStart.FindStringSubmatch(lines[i])
+		if m == nil {
+			kept = append(kept, lines[i])
+			continue
+		}
+		end := -1
+		if strings.Contains(m[1], "^C") {
+			end = i
+		}
+		for j := i + 1; end < 0 && j < len(lines); j++ {
+			if strings.Contains(lines[j], "^C") {
+				end = j
+			}
+		}
+		if end < 0 {
+			kept = append(kept, lines[i:]...)
+			break
+		}
+		i = end
+	}
+	return strings.Join(kept, "\n")
+}
+
 func containsAny(s string, subs []string) bool {
 	for _, sub := range subs {
 		if strings.Contains(s, sub) {
@@ -155,7 +192,7 @@ func Show(ctx context.Context, d Device, cmd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if errs := cliErrors(out); errs != nil {
+	if errs := cliErrors(withoutBanners(out)); errs != nil {
 		return "", fmt.Errorf("the device refused %q: %s", cmd, strings.Join(errs, "; "))
 	}
 	return out, nil
