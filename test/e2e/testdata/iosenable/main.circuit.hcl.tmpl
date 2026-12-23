@@ -1,0 +1,28 @@
+circuit "ios" {
+  hosts = { r1 = "{{.Host}}" }
+
+  ssh {
+    port                 = {{.Port}}
+    user                 = "ops"
+    private_key_file     = "{{.KeyFile}}"
+    known_hosts_file     = "{{.KnownHosts}}"
+    become               = true
+    become_password_file = "{{.PasswordFile}}"
+  }
+
+  step "banner" {
+    ios_banner {
+      type = "exec"
+      text = <<-EOT
+        Privileged access is logged.
+        Enter your password:
+      EOT
+    }
+  }
+
+  step "name" {
+    ios_hostname {
+      name = "c3x-enable"
+    }
+  }
+}
