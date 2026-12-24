@@ -86,6 +86,7 @@ func (b *Local) opApply(
 
 	stateHook := new(StateHook)
 	op.Hooks = append(op.Hooks, stateHook)
+	conn3xStop := conn3xWatchStop(op) // CONN3X: after stateHook (#2338)
 
 	// Get our context
 	lr, _, opState, contextDiags := b.localRun(ctx, stopCtx, op)
@@ -287,10 +288,14 @@ func (b *Local) opApply(
 		defer panicHandler()
 		defer close(doneCh)
 		log.Printf("[INFO] backend/local: apply calling Apply")
-		applyState, applyDiags = lr.Core.Apply(ctx, plan, lr.Config, lr.ApplyOpts)
+		// CONN3X: cancelCtx, not ctx, so the second interrupt reaches the
+		// steps still running: the first only stops new ones (#2338).
+		applyState, applyDiags = lr.Core.Apply(cancelCtx, plan, lr.Config, lr.ApplyOpts)
 	}()
 
-	if b.opWait(doneCh, stopCtx, cancelCtx, lr.Core, opState, op.View) {
+	// CONN3X: after an interrupt, let the walk and the Stop end, and save
+	// the state below, rather than exit mid-write (#2338).
+	if !conn3xStop.await(b.opWait(doneCh, stopCtx, cancelCtx, lr.Core, opState, op.View), doneCh, stopCtx) {
 		return
 	}
 	diags = diags.Append(applyDiags)
