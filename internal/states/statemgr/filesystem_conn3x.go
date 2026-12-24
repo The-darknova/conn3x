@@ -18,13 +18,17 @@ package statemgr
 //     it and the directory;
 //  3. truncate and write the state file, fsync it;
 //  4. remove the sidecar, the one refreshState recovered from, and every
-//     other trusted sidecar of the lineage just written.
+//     other trusted sidecar of the lineage just written whose serial is no
+//     higher (a forced push removes them all).
 //
-// A sidecar of another lineage, or one that can't be trusted or read, is
-// left alone: it may be the only complete copy.
+// A sidecar of another lineage, one with a higher serial, or one that
+// can't be trusted or read, is left alone: it may be the only complete
+// copy.
 //
 // If the state file is later found empty or unparseable, refreshState
-// recovers from the sidecar.
+// recovers from the sidecar. If it parses but a trusted sidecar of its
+// lineage has a higher serial, refreshState fails and names both, and the
+// user keeps one (#2353): see conn3xNewerCopies.
 
 import (
 	"bytes"
@@ -117,19 +121,21 @@ func (s *Filesystem) conn3xRemoveRecovered() {
 	s.conn3xRecovered = ""
 }
 
-// conn3xRemoveSuperseded removes, after a durable write, every sidecar we
-// trust with the lineage just written: the write is newer than all of
-// them, whatever their serial (a forced push can lower it). A copy of
+// conn3xRemoveSuperseded removes, after a durable write of lineage and
+// serial, every sidecar we trust with that lineage and a serial no higher.
+// A higher-serial copy may be a newer write that never landed, so it
+// stays, and the next read stops on it (#2353), unless this write is a
+// forced push, which the user asked to replace everything. A copy of
 // another lineage, or one we can't trust or read, may be the only
 // complete one left, so it stays until the user removes it.
-func (s *Filesystem) conn3xRemoveSuperseded(lineage string) {
+func (s *Filesystem) conn3xRemoveSuperseded(lineage string, serial uint64, forced bool) {
 	stateFi, err := os.Stat(s.path)
 	if err != nil {
 		return
 	}
 	trust := func(fi os.FileInfo) error { return conn3xTrust(fi, stateFi) }
 	for _, name := range conn3xSidecarNames(s.path) {
-		if sf, err := conn3xReadNoFollow(name, s.encryption, trust); err == nil && sf.Lineage == lineage {
+		if sf, err := conn3xReadNoFollow(name, s.encryption, trust); err == nil && sf.Lineage == lineage && (forced || sf.Serial <= serial) {
 			conn3xRemove(name)
 		}
 	}
@@ -203,11 +209,21 @@ func (s *Filesystem) conn3xPersist(state *states.State) error {
 	}
 	conn3xRemove(sidecar)
 	s.conn3xRemoveRecovered()
-	s.conn3xRemoveSuperseded(s.file.Lineage)
+	s.conn3xRemoveSuperseded(s.file.Lineage, s.file.Serial, false)
 
 	// Any future reads must come from the file we've now updated
 	s.readPath = s.path
 	return nil
+}
+
+// conn3xForcedSweep runs after a forced import's write (state push
+// -force): the user asked to replace the state, so every trusted copy of
+// the lineage written goes, higher serials included. err is the write's.
+func (s *Filesystem) conn3xForcedSweep(err error, force bool) error {
+	if err == nil && force && s.stateFileOut != nil && s.file != nil {
+		s.conn3xRemoveSuperseded(s.file.Lineage, s.file.Serial, true)
+	}
+	return err
 }
 
 func (s *Filesystem) conn3xTruncate() error {
@@ -240,17 +256,96 @@ func conn3xWriteBackup(path string, f *statefile.File, enc encryption.StateEncry
 // conn3xRecover is called with the result of reading the state file in
 // refreshState. If the file this manager writes existed before it and is
 // empty or doesn't parse, it returns the snapshot from a sidecar left by an
-// interrupted write, when one can be trusted. Otherwise it returns f and err
-// unchanged.
+// interrupted write, when one can be trusted. If the file parses but a
+// trusted sidecar of its lineage has a higher serial and this manager
+// holds the lock, it returns the error from conn3xNewerCopies. Otherwise
+// it returns f and err unchanged.
 func (s *Filesystem) conn3xRecover(f *statefile.File, err error) (*statefile.File, error) {
-	if err == nil || s.readPath != s.path {
+	if s.readPath != s.path {
 		return f, err
+	}
+	if err == nil {
+		// Only under the lock: without it, a running write's sidecar sits
+		// beside the file it is about to replace (#2353).
+		if s.lockID == "" {
+			return f, nil
+		}
+		if nerr := s.conn3xNewerCopies(f); nerr != nil {
+			return nil, nerr
+		}
+		return f, nil
 	}
 	if rf, name := s.conn3xSidecar(true); rf != nil {
 		s.conn3xRecovered = name
 		return rf, nil
 	}
 	return f, err
+}
+
+// conn3xNewerCopies returns an error when a trusted sidecar with the
+// lineage of the parseable state f has a higher serial. A write that
+// stopped after its sidecar and before the truncate leaves exactly that,
+// but so does a rollback of the state file, or a forced push of a lower
+// serial that stopped before its sweep, and nothing on disk tells them
+// apart reliably: modification times are preserved by cp -p, mv and tar,
+// and lag on some file systems. So the copy is neither used nor removed,
+// and every command that takes the lock stops until the user keeps one of
+// the two. It runs only under the lock: a reader without it can't tell a
+// leftover copy from a write in progress, and reads the file as is.
+func (s *Filesystem) conn3xNewerCopies(f *statefile.File) error {
+	stateFi, err := os.Stat(s.path)
+	if err != nil {
+		return nil
+	}
+	trust := func(fi os.FileInfo) error { return conn3xTrust(fi, stateFi) }
+	best := ""
+	var copies, rm []string
+	var bestSerial uint64
+	for _, name := range conn3xSidecarNames(s.path) {
+		sf, err := conn3xReadNoFollow(name, s.encryption, trust)
+		if err != nil || sf.Lineage != f.Lineage || sf.Serial <= f.Serial {
+			// Untrusted, unrelated or superseded: the next write's sweep
+			// decides, as it does when the file is healthy.
+			continue
+		}
+		// Absolute, so the commands work from any directory (-chdir).
+		abs := conn3xAbs(name)
+		copies = append(copies, fmt.Sprintf("%s (serial %d)", abs, sf.Serial))
+		rm = append(rm, conn3xQuote(abs))
+		if best == "" || sf.Serial > bestSerial {
+			best, bestSerial = abs, sf.Serial
+		}
+	}
+	if best == "" {
+		return nil
+	}
+	return fmt.Errorf("%s has serial %d, but a copy of the same state beside it has a higher serial: %s. A run may have stopped after writing the copy and before it rewrote the state file, or the state file may have been rolled back on purpose; Conn3x won't choose. Inspect them, then either use the newest copy:\n\n  cp %s %s\n\nor keep the current state:\n\n  rm %s\n\nand run the command again.",
+		conn3xAbs(s.path), f.Serial, strings.Join(copies, ", "), conn3xQuote(best), conn3xQuote(conn3xAbs(s.path)), strings.Join(rm, " "))
+}
+
+// conn3xAbs returns p made absolute, or p if that fails.
+func conn3xAbs(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// conn3xQuote quotes p for a POSIX shell when it needs it.
+// shortcut: POSIX quoting only; PowerShell reads '...' too unless p holds a quote.
+func conn3xQuote(p string) string {
+	if !strings.ContainsAny(p, " \t'\"$`\\!*?[]{}()<>|&;~#") {
+		return p
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+// conn3xWarnOnce warns once per command: several state managers may read
+// the same file.
+func conn3xWarnOnce(msg string) {
+	if _, dup := conn3xWarned.LoadOrStore(msg, true); !dup {
+		conn3xWarn(msg)
+	}
 }
 
 // conn3xBackupRead is called with the result of reading the state file in
@@ -270,11 +365,7 @@ func (s *Filesystem) conn3xBackupRead(f *statefile.File, err error) (*statefile.
 func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 	say := func(msg string) {
 		if warn {
-			// Once per command: several state managers may read the
-			// same file.
-			if _, dup := conn3xWarned.LoadOrStore(msg, true); !dup {
-				conn3xWarn(msg)
-			}
+			conn3xWarnOnce(msg)
 		} else {
 			log.Printf("[TRACE] statemgr.Filesystem: %s", msg)
 		}
@@ -294,18 +385,52 @@ func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 	if len(all) == 0 {
 		return nil, ""
 	}
+	// What each copy holds, when it could be read and trusted.
+	read := map[string]*statefile.File{}
+	// A damaged file fails every read, state push's included, until a
+	// copy is used.
+	damaged := stateFi.Size() > 0
 	// Every copy not used is kept until a write supersedes it; say where,
-	// and how to use one.
-	keep := func(used string) {
-		var kept []string
+	// and how to use one. cur is the state a push would land on.
+	keep := func(used string, cur *statefile.File) {
+		var plain, force, copyOver, unread []string
 		for _, n := range all {
-			if n != used {
-				kept = append(kept, n)
+			if n == used {
+				continue
+			}
+			sf := read[n]
+			n = conn3xAbs(n) // usable from any directory (-chdir)
+			switch {
+			case sf == nil:
+				unread = append(unread, n)
+			case damaged && used == "":
+				copyOver = append(copyOver, n)
+			// state push refuses another lineage, or a serial not above
+			// the current one, without -force (#2354).
+			case cur != nil && (sf.Lineage != cur.Lineage || sf.Serial <= cur.Serial):
+				force = append(force, n)
+			default:
+				plain = append(plain, n)
 			}
 		}
-		if len(kept) > 0 {
-			say(fmt.Sprintf("kept state copies, which stay until you remove them or a write of their lineage replaces them: %s. To restore one by hand, inspect it, then run `conn3x state push <file>` or copy it over %s.", strings.Join(kept, ", "), s.path))
+		kept := append(append(append(append([]string{}, plain...), force...), copyOver...), unread...)
+		if len(kept) == 0 {
+			return
 		}
+		msg := fmt.Sprintf("kept state copies, which stay until you remove them or a later write of their lineage supersedes them: %s.", strings.Join(kept, ", "))
+		if len(plain) > 0 {
+			msg += fmt.Sprintf(" To restore %s, inspect it, then run `conn3x state push <file>`.", strings.Join(plain, " or "))
+		}
+		if len(force) > 0 {
+			msg += fmt.Sprintf(" To restore %s, whose lineage or serial doesn't follow the current state, inspect it, then run `conn3x state push -force <file>`, which replaces the current state.", strings.Join(force, " or "))
+		}
+		if len(copyOver) > 0 {
+			msg += fmt.Sprintf(" To restore %s, inspect it, then copy it over %s (state push can't read the damaged file).", strings.Join(copyOver, " or "), conn3xAbs(s.path))
+		}
+		if len(unread) > 0 {
+			msg += fmt.Sprintf(" %s can't be read or trusted: inspect it, or delete it.", strings.Join(unread, ", "))
+		}
+		say(msg)
 	}
 
 	// The lineage to trust: the last snapshot this manager knew, else the
@@ -323,7 +448,7 @@ func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 			// Fail closed: a backup that exists but can't be trusted is no
 			// reason to take a sidecar on trust instead.
 			say(fmt.Sprintf("not recovering %s from a copy: its backup %s can't be used to check the copy's lineage: %s", s.path, s.backupPath, err))
-			keep("")
+			keep("", nil)
 			return nil, ""
 		}
 	}
@@ -336,6 +461,7 @@ func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 			say(fmt.Sprintf("ignoring state copy %s: %s", name, readErr))
 			continue
 		}
+		read[name] = sf
 		if ref != nil && sf.Lineage != ref.Lineage {
 			say(fmt.Sprintf("ignoring state copy %s: its lineage %q is not this state's %q", name, sf.Lineage, ref.Lineage))
 			continue
@@ -347,7 +473,7 @@ func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 		if len(found) > 1 {
 			say(fmt.Sprintf("%s is empty or damaged and %d copies of it exist with nothing to choose between them", s.path, len(found)))
 		}
-		keep("")
+		keep("", ref)
 		return nil, ""
 	}
 	best := 0
@@ -357,7 +483,7 @@ func (s *Filesystem) conn3xSidecar(warn bool) (*statefile.File, string) {
 		}
 	}
 	say(fmt.Sprintf("%s is empty or damaged, probably from an interrupted write; using the copy in %s (serial %d). The next state write replaces the file and removes that copy.", s.path, names[best], found[best].Serial))
-	keep(names[best])
+	keep(names[best], found[best])
 	return found[best], names[best]
 }
 

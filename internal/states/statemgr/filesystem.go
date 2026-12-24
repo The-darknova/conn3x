@@ -478,7 +478,7 @@ func (s *Filesystem) WriteStateForMigration(f *statefile.File, force bool) error
 		return err
 	}
 
-	return s.persistState(nil)
+	return s.conn3xForcedSweep(s.persistState(nil), force) // CONN3X: a forced push supersedes every copy (#2353)
 }
 
 // Open the state file, creating the directories and file as needed.
