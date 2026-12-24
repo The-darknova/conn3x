@@ -10,10 +10,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 	"gopkg.in/yaml.v3"
+
+	"github.com/opentofu/opentofu/internal/conn3x/convert"
 )
 
 // A task with a literal loop of plain values becomes a step with for_each
@@ -31,12 +34,21 @@ var marks = regexp.MustCompile("\x00([^\x00]*)\x00")
 // readableReason displays references in diagnostic text without leaking the
 // converter's internal markers into summaries or TODO comments.
 func readableReason(reason string) string {
+	// A reason that quotes more than this, as one carrying a long chain of
+	// values does, isn't read through: what it quotes could be anything.
+	if len(reason) > maxReason {
+		return "stays for review: the reason quotes more than the converter shows; see the playbook"
+	}
+	reason = redactedText(reason)
 	reason = marks.ReplaceAllStringFunc(reason, func(mark string) string {
 		return "${" + mark[1:len(mark)-1] + "}"
 	})
 	// Any NUL left is unpaired and has no reference to show.
 	return strings.ReplaceAll(reason, "\x00", "")
 }
+
+// maxReason is the longest reason readableReason quotes.
+const maxReason = 4096
 
 // fillMarks puts with in place of each mark, so a module's own checks can
 // run on the text around a variable without failing on the variable.
@@ -541,8 +553,9 @@ func (c *converter) loopOverWhy(v string) string {
 		return ""
 	}
 	if why := c.role.defaultWhy[x]; why != "" {
-		if j := jinjaItem(c.role.defaultNodes[x]); j != "" {
-			return fmt.Sprintf("loops over %s, a role default whose items are maps with Jinja in them, such as %q, and the converter builds a default from others only as text or a list of text", x, j)
+		// Not its items' text, which can hold a secret (#2220 rescan 22).
+		if jinjaItem(c.role.defaultNodes[x]) != "" {
+			return fmt.Sprintf("loops over %s, a role default whose items are maps with Jinja in them, and the converter builds a default from others only as text or a list of text", x)
 		}
 		return fmt.Sprintf("loops over %s, a role default that %s", x, why)
 	}
@@ -588,3 +601,117 @@ func (c *converter) readElsewhere(names []string, node *yaml.Node) bool {
 	}
 	return false
 }
+
+// redactedText is text a reason, a note or the summary quotes from a task,
+// with what could be a secret left out, as the body leaves it out (#2220
+// rescan 43): every literal inside a Jinja expression, as default('x') or
+// a lookup's token='x' has; a URL's user information; and every value
+// hideSecretArgs hides, as --password=x has.
+func redactedText(s string) string {
+	// Plays that alias one task give the same text again and again.
+	redactMu.Lock()
+	r, ok := redactMemo[s]
+	redactMu.Unlock()
+	if ok {
+		return r
+	}
+	r = redactedTextOnce(s)
+	redactMu.Lock()
+	if len(redactMemo) > 1<<14 || len(s) > 4096 {
+		redactMemo = map[string]string{}
+	}
+	if len(s) <= 4096 {
+		redactMemo[s] = r
+	}
+	redactMu.Unlock()
+	return r
+}
+
+var (
+	redactMu   sync.Mutex
+	redactMemo = map[string]string{}
+)
+
+// redactedTextOnce is redactedText, worked out.
+func redactedTextOnce(s string) string {
+	s = jinjaReplace(s, func(span string) string {
+		return jinjaLiteral.ReplaceAllString(span, "'…'")
+	})
+	s = urlUserinfo.ReplaceAllString(s, "${1}…@")
+	s = cmdSecret.ReplaceAllStringFunc(s, func(m string) string {
+		return m[:strings.IndexFunc(m, func(r rune) bool { return r != ' ' && r != '\t' })] + "(secret left out)"
+	})
+	s = hideSecretArgs(s)
+	// The rest of textGate's predicates, word by word: user:password@host
+	// and a word that looks like a secret, as a token does, become …
+	// (#2220 rescan 47).
+	words := wordRe.ReplaceAllStringFunc(s, func(w string) string {
+		if urlSecret(w) || convert.LooksSecret(w) {
+			return "…"
+		}
+		return w
+	})
+	// What the gate trips on as a whole, quoted, split as a shell splits
+	// it, or across words, as Bearer x or password = x, that no word
+	// shows alone: the whole text goes (#2220 rescan 48).
+	if proseCheck(words) || spacedSecretIn(words) {
+		return "…"
+	}
+	return words
+}
+
+// redactedWords is redactedText's word by word pass alone, for the
+// converter's own prose that quotes a name, as an inventory error does,
+// where its flags, as -vault-password-file, would read as a secret's.
+func redactedWords(s string) string {
+	s = urlUserinfo.ReplaceAllString(s, "${1}…@")
+	return wordRe.ReplaceAllStringFunc(s, func(w string) string {
+		if urlSecret(w) || convert.LooksSecret(w) {
+			return "…"
+		}
+		return w
+	})
+}
+
+// spacedSecretIn reports whether s holds spacedSecret with a value that
+// isn't a bool or one of the words a module's options take, as
+// update_password: on_create.
+func spacedSecretIn(s string) bool {
+	for _, m := range spacedSecret.FindAllStringSubmatch(s, -1) {
+		switch strings.ToLower(strings.Trim(m[1]+m[2], `'".,;`)) {
+		case "true", "false", "yes", "no", "on_create", "always", "null", "none", "":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// proseCheck is textGate's check on prose, a reason or a note: without
+// the shell's split, which an apostrophe, as in can't, would join into
+// one word.
+func proseCheck(s string) bool {
+	for _, t := range []string{s, jinjaOneWord(s), unquoted.Replace(s)} {
+		if urlSecret(t) || hideSecretArgs(t) != t || cmdSecret.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// spacedSecret is a secret written across words, as convert.LooksSecret
+// reads it in a value but a word can't show alone: Bearer x, Basic x, or
+// password = x, but for a bool or a word such as on_create.
+var spacedSecret = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})|\b[a-z_]*(?:password|passwd|secret|token)\s*[:=]\s*['"]?([^\s'"]{4,})`)
+
+var wordRe = regexp.MustCompile(`[^\s'"(),;]+`)
+
+var (
+	jinjaLiteral = regexp.MustCompile(`(?s)'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"`) // (?s): a backslash before a line break (rescan 59)
+	// urlUserinfo is a URL's user information, scheme:// or a CIFS //, up
+	// to its @, with any spaces a reference to it written in a step has: a
+	// password there is a secret wherever it's written.
+	// A line break or a tab in it counts too, as urlsplit drops them
+	// (#2220 rescan 44).
+	urlUserinfo = regexp.MustCompile(`(//)[^/@]+@`)
+)

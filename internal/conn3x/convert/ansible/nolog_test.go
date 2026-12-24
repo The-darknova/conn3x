@@ -48,8 +48,9 @@ func TestNoLogRoleTask(t *testing.T) {
 			want: []string{"password_wo = var.mysql_root_password"}, ephemeral: true,
 		},
 		"redhat_subscription literal key": {
-			task:   "redhat_subscription: {org_id: \"1\", activationkey: hunter2}",
-			reason: "activationkey a value written into the role",
+			task: "redhat_subscription: {org_id: \"1\", activationkey: hunter2}",
+			// A literal in an argument the argspec hides (#2220 rescan 44).
+			reason: "sets no_log, so its values are meant to stay out of sight",
 		},
 		"luks_device passphrase": {
 			task: "community.crypto.luks_device: {device: /dev/sdb, name: data, state: opened, passphrase: \"{{ mysql_root_password }}\"}",
@@ -60,20 +61,24 @@ func TestNoLogRoleTask(t *testing.T) {
 			want: []string{"mysql_root_password = var.mysql_root_password", "write_only = true"}, ephemeral: true,
 		},
 		"literal": {
-			task:   "copy: {dest: /root/.pw, content: hunter2}",
-			reason: "content a value written into the role",
+			task: "copy: {dest: /root/.pw, content: hunter2}",
+			// A literal in an argument the argspec hides stays out
+			// (#2220 rescan 43).
+			reason: "sets no_log, so its values are meant to stay out of sight",
 		},
 		"literal password": {
-			task:   "mysql_user: {name: app, password: hunter2}",
-			reason: "password a value written into the role",
+			task: "mysql_user: {name: app, password: hunter2}",
+			// A literal in an argument the argspec hides (#2220 rescan 44).
+			reason: "sets no_log, so its values are meant to stay out of sight",
 		},
 		"password expression": {
 			task:   "mysql_user: {name: app, password: \"{{ mysql_root_password | default('hunter2') }}\"}",
 			reason: "password an expression rather than one role default",
 		},
 		"no write-only form": {
-			task:   "lineinfile: {path: /etc/app.conf, line: \"pw={{ mysql_root_password }}\"}",
-			reason: "passes var.mysql_root_password to the line step's line, which has no write-only form",
+			task: "lineinfile: {path: /etc/app.conf, line: \"pw={{ mysql_root_password }}\"}",
+			// pw= is a secret's place, which no step writes (#2220 rescan 43).
+			reason: "sets no_log, so its values are meant to stay out of sight",
 		},
 		"mixed": {
 			task:   "copy: {dest: \"{{ app_dir }}/pw\", content: \"{{ mysql_root_password }}\"}",

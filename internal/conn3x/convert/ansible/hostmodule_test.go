@@ -32,14 +32,15 @@ func convertHostModules(t *testing.T, playbook string) Result {
 // that runs it on the host, with its arguments typed as Ansible reads them
 // and play variables filled in; the program is written once (#1770).
 func TestHostModules(t *testing.T) {
+	// No play var: wait_for_x, a module nothing knows, is a secret signal,
+	// which would withhold one (#2220).
 	const play = `- hosts: box
-  vars: { owner: finance }
   tasks:
     - name: Tag the report
       community.general.xattr:
         path: /srv/report.csv
         key: owner
-        value: "{{ owner }}"
+        value: finance
         follow: yes
         mode: 0644
         extra: { "a-b": [1, "x", null] }
@@ -106,9 +107,11 @@ func TestHostModulesPlayCollections(t *testing.T) {
 // safely, stays for review with why.
 func TestHostModulesRefuses(t *testing.T) {
 	for want, task := range map[string]string{
-		"looks like a secret":         "community.general.foo: { login_password: x }",
-		"sets no_log":                 "community.general.foo: { name: x }\n      no_log: true",
-		"doesn't loop a module":       "community.general.foo: { name: \"{{ item }}\" }\n      loop: [a, b]",
+		"looks like a secret": "community.general.foo: { login_password: x }",
+		"sets no_log":         "community.general.foo: { name: x }\n      no_log: true",
+		// An unknown module's arguments are free text, so its loop's items
+		// are withheld first (#2220, the structural rule).
+		"loops over items it reads":   "community.general.foo: { name: \"{{ item }}\" }\n      loop: [a, b]",
 		"Jinja expression":            "community.general.foo: { name: \"{{ lookup('env', 'X') }}\" }",
 		"isn't a play variable":       "community.general.foo: { name: \"{{ nope }}\" }",
 		"runs on the controller":      "pause: { seconds: 1 }",

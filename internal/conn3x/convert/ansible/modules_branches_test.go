@@ -11,7 +11,7 @@ import (
 // More of each module's arguments: what converts says what it maps to.
 func TestConvertModuleOptions(t *testing.T) {
 	for task, want := range map[string][]string{
-		"copy: { dest: /etc/sudoers.d/a, content: x, validate: 'visudo -cf \"%s\"' }":                                              {`validate = "visudo -cf %s"`},
+		"lineinfile: {path: /etc/sudoers.d/a, line: x, validate: 'visudo -cf \"%s\"', create: true}":                               {`validate = "visudo -cf %s"`},
 		"lineinfile: { path: /etc/a, line: x, state: absent, create: yes }":                                                        {"line {", `state  = "absent"`, "create = true"},
 		"lineinfile: { path: /etc/a, line: x, insertbefore: BOF }":                                                                 {`insert_before = "BOF"`},
 		"package: { name: [a, b], state: removed }":                                                                                {`name  = "a"`, `name  = "b"`, `state = "absent"`},
@@ -28,10 +28,10 @@ func TestConvertModuleOptions(t *testing.T) {
 		"postgresql_user: { name: app, db: app, priv: 'TEMP,CREATE,,CONNECT' }":                                                    {`"TEMPORARY", "CREATE", "CONNECT"`},
 		"postgresql_user: { name: app, role_attr_flags: 'LOGIN' }":                                                                 {"login = true"},
 		"postgresql_user: { name: app, role_attr_flags: 'NOLOGIN,NOSUPERUSER,NOCREATEDB,NOCREATEROLE,NOREPLICATION,NOBYPASSRLS' }": {"login      = false", "attributes = []"},
-		"postgresql_user: { name: app, password: s3cret }":                                                                         {"password_wo from an ephemeral variable"},
+		"postgresql_user: { name: app, password: '{{ pw }}' }":                                                                     {"password_wo from an ephemeral variable"},
 		"mysql_user: { name: app, priv: { 'app.*': 'SELECT,INSERT' } }":                                                            {"grants", `"SELECT", "INSERT"`},
 		"mysql_user: { name: app, priv: '*.*:USAGE' }":                                                                             {"grants = {}"},
-		"mysql_user: { name: app, priv: 'app.*:ALL', password: x }":                                                                {`"ALL PRIVILEGES"`, "password_wo"},
+		"mysql_user: { name: app, priv: 'app.*:ALL', password: '{{ pw }}' }":                                                       {`"ALL PRIVILEGES"`, "password_wo"},
 		"ufw: { rule: allow, port: '22' }":                                                                                         {`port   = "22"`},
 		"lvol: { vg: data, lv: app, size: 10g, force: yes, shrink: no }":                                                           {"lvm_logical_volume {", `size = "10g"`},
 		"lvol: { vg: data, lv: app, size: 10g, force: yes }":                                                                       {"force = true", "TODO(convert): force = true lets this step shrink"},
@@ -217,12 +217,12 @@ func TestConvertCopyRemoteSrc(t *testing.T) {
 
 func TestConvertModuleOptionRefusals(t *testing.T) {
 	for task, reason := range map[string]string{
-		"copy: { dest: /tmp/h }":                                                          "has neither content nor src",
-		"copy: { dest: /tmp/h, content: x, force: no }":                                   "sets force: no",
-		"copy: { dest: /tmp/h, content: x, validate: 'check' }":                           "validate has no %s",
-		"copy: { dest: /tmp/h, content: x, validate: 'check %s | grep ok' }":              "validate uses shell syntax",
-		"lineinfile: { path: /etc/a, line: '\\2', regexp: '^(a)', backrefs: yes }":        "naming group 2",
-		"lineinfile: { path: /etc/a, line: '\\1', regexp: '^(\\s)', backrefs: yes }":      "using \\s",
+		"copy: { dest: /tmp/h }": "has neither content nor src",
+		"copy: { dest: /tmp/h, src: /tmp/a, remote_src: true, force: no }":                  "sets force: no",
+		"lineinfile: {path: /tmp/h, line: x, validate: 'check', create: true}":              "validate has no %s",
+		"lineinfile: {path: /tmp/h, line: x, validate: 'check %s | grep ok', create: true}": "validate uses shell syntax",
+		"lineinfile: { path: /etc/a, line: '\\2', regexp: '^(a)', backrefs: yes }":          "naming group 2",
+		"lineinfile: { path: /etc/a, line: '\\1', regexp: '^(\\s)', backrefs: yes }":        "using \\s",
 		"package: { state: present }":                                                     "names no package",
 		"file: { path: /srv/l, src: /srv/t, state: link, owner: root }":                   "sets owner, group or mode on a link",
 		"file: { path: /srv, state: directory, recurse: yes, mode: '0755' }":              "sets recurse with a numeric mode",
@@ -306,7 +306,7 @@ func TestConvertModuleOptionRefusals(t *testing.T) {
 		"command: { argv: [echo, $HOME], creates: /x }":                                   "which Ansible expands before running",
 		"command: { argv: [ls, ~/x], creates: /x }":                                       "which Ansible expands before running",
 		"command: { argv: [awk, '{print $1}'], creates: /x }":                             "which Ansible expands before running",
-		"command: 'echo $HOME'\n      args: { creates: /x }":                              "has a $ in an argument, $HOME",
+		"command: 'echo $HOME'\n      args: { creates: /x }":                              "has a $ in an argument",
 		"command: make\n      args: { creates: '/out/*.o' }":                              "creates is a glob pattern",
 		"uri: { url: 'http://x' }":                                                        "makes a request; only a uri task that retries",
 	} {

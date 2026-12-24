@@ -4,6 +4,7 @@
 package ansible
 
 import (
+	"fmt"
 	"math/rand"
 	"path/filepath"
 	"regexp"
@@ -80,7 +81,8 @@ func TestHostModulesRefusesSecretNames2174(t *testing.T) {
 // its argument is called.
 func TestHostModulesRefusesSecretValue(t *testing.T) {
 	res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: {url: 'https://bob:SEKRETvalue1@example.com/'}\n")
-	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "looks like a secret") || strings.Contains(shown(res), "SEKRET") {
+	// The gate's reason comes first now (#2220 rescan 45).
+	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, looksSecret) || strings.Contains(shown(res), "SEKRET") {
 		t.Errorf("review %+v\n%s", res.Review, res.HCL)
 	}
 }
@@ -88,7 +90,7 @@ func TestHostModulesRefusesSecretValue(t *testing.T) {
 // key alone is not a secret: authorized_key's is a public key, and
 // xattr's is an attribute name.
 func TestBareKeyStaysVisible(t *testing.T) {
-	res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      community.general.foo: {key: PUBLICvalue1, path: /a}\n")
+	res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      ansible.posix.acl: {key: PUBLICvalue1, path: /a}\n")
 	if !strings.Contains(shown(res), "PUBLICvalue1") {
 		t.Errorf("bare key hidden:\n%s", shown(res))
 	}
@@ -113,12 +115,14 @@ func TestReviewEchoHidesSecretFlags(t *testing.T) {
 	} {
 		for _, mod := range []string{"command", "shell"} {
 			// A loop sends the task to review, so it is echoed.
-			res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+mod+": "+cmd+"\n      loop: \"{{ q }}\"\n      changed_when: false\n")
+			res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+mod+": "+cmd+"\n      loop: \"{{ qs }}\"\n      changed_when: false\n")
 			out := shown(res)
 			if len(res.Review) == 0 {
 				t.Fatalf("%s: not sent to review, so not echoed:\n%s", cmd, out)
 			}
-			if strings.Contains(out, "SEKRET") || !strings.Contains(out, "ACME") {
+			// The secret is a signal, so ACME is withheld too (#2220, the
+			// blunt rule).
+			if strings.Contains(out, "SEKRET") {
 				t.Errorf("%s:\n%s", cmd, out)
 			}
 		}
@@ -128,7 +132,8 @@ func TestReviewEchoHidesSecretFlags(t *testing.T) {
 // A secret a play variable holds counts once filled in.
 func TestHostModulesRefusesSecretVariable(t *testing.T) {
 	res := convertHostModules(t, "- hosts: box\n  vars: {repo: 'https://bob:SEKRETvalue1@example.com/'}\n  tasks:\n    - name: t\n      community.general.foo: {url: '{{ repo }}'}\n")
-	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "looks like a secret") || strings.Contains(shown(res), "SEKRET") {
+	// The play withholds it, so the step reads its secret mark (#2220).
+	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "a secret the play or inventory sets") || strings.Contains(shown(res), "SEKRET") {
 		t.Errorf("review %+v\n%s", res.Review, res.HCL)
 	}
 }
@@ -138,27 +143,33 @@ func TestHostModulesRefusesSecretVariable(t *testing.T) {
 // -host-modules. A module named like a secret, as authorized_key is, keeps
 // its arguments, each read alone.
 func TestSecretNamesThatHoldNone(t *testing.T) {
-	res := convertString(t, `- hosts: all
+	const play = `- hosts: all
   tasks:
     - name: t
-      community.general.foo: {use_psk: true, validate_certs: no, ca_cert: /etc/CAfile1, ssh_key_bits: 4096, passphrase: SEKRETvalue1}
-      loop: "{{ q }}"
+      community.general.xattr: {use_psk: true, validate_certs: no, ca_cert: /etc/CAfile1, ssh_key_bits: 4096%s}
+      loop: "{{ qs }}"
     - name: u
       authorized_key: {user: bob, key: PUBLICvalue1, path: /x}
-      loop: "{{ q }}"
+      loop: "{{ qs }}"
     - name: v
-      community.general.foo: use_psk=yes bind_pw=SEKRETvalue2
-`)
-	out := shown(res)
-	for _, want := range []string{"use_psk: true", "validate_certs: no", "ca_cert: /etc/CAfile1", "ssh_key_bits: 4096", "key: PUBLICvalue1", "use_psk=yes"} {
+      community.general.xattr: %s
+`
+	// None of these is a secret signal, so the echo keeps them, from a
+	// module the converter knows, as one it doesn't is a signal. A free
+	// form's use_psk=yes is one: its value has no tag, so it may be the
+	// string "yes".
+	out := shown(convertString(t, fmt.Sprintf(play, "", "x=1")))
+	for _, want := range []string{"use_psk: true", "validate_certs: no", "ca_cert: /etc/CAfile1", "ssh_key_bits: 4096", "key: PUBLICvalue1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("echo lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "SEKRET") {
+	// With a secret beside them, everything is withheld (#2220, the blunt
+	// rule).
+	if out := shown(convertString(t, fmt.Sprintf(play, ", passphrase: SEKRETvalue1", "use_psk=yes bind_pw=SEKRETvalue2"))); strings.Contains(out, "SEKRET") {
 		t.Errorf("echo shows a secret:\n%s", out)
 	}
-	res = convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: {use_psk: true, validate_certs: no, ca_cert: /etc/ca, key_id: ABC}\n")
+	res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: {use_psk: true, validate_certs: no, ca_cert: /etc/ca, key_id: ABC}\n")
 	if len(res.Review) != 0 {
 		t.Errorf("review %+v\n%s", res.Review, res.HCL)
 	}
@@ -186,7 +197,7 @@ func TestReviewEchoHidesTaskLevelSecrets(t *testing.T) {
 		"github_token: [SEKRETv1]",
 		"block:\n        - docker_secret: {name: x, data: SEKRETv1}",
 	} {
-		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ q }}\"\n")
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ qs }}\"\n")
 		if len(res.Review) == 0 || strings.Contains(shown(res), "SEKRET") {
 			t.Errorf("%s:\n%s", task, shown(res))
 		}
@@ -219,7 +230,7 @@ func TestReviewEchoHidesPlayAndRoleSecrets(t *testing.T) {
 // password="yes" is a secret.
 func TestHostModulesFreeFormQuotedBool(t *testing.T) {
 	res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: password=\"yes\" x=1\n")
-	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "looks like a secret") {
+	if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, looksSecret) {
 		t.Errorf("review %+v\n%s", res.Review, res.HCL)
 	}
 }
@@ -232,8 +243,8 @@ func TestReviewEchoHidesQuotedFlagValues(t *testing.T) {
 		"'foo --password \"a\\\"b SEKRETv1\" --org ACME'",
 		"'foo --org ACME --password \"a SEKRETv1'",
 	} {
-		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ q }}\"\n")
-		if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") || !strings.Contains(out, "ACME") {
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ qs }}\"\n")
+		if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") {
 			t.Errorf("%s:\n%s", cmd, out)
 		}
 	}
@@ -247,7 +258,7 @@ func TestReviewEchoHidesSecretWithLoops(t *testing.T) {
 			t.Errorf("%s:\n%s", k, shown(res))
 		}
 	}
-	res := convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.foo: {a: 1}\n      with_items: [shown_item]\n")
+	res := convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.xattr: {a: 1}\n      with_items: [shown_item]\n")
 	if !strings.Contains(shown(res), "shown_item") {
 		t.Errorf("with_items hidden:\n%s", shown(res))
 	}
@@ -273,7 +284,7 @@ func TestHostModulesRefusesSecretModules(t *testing.T) {
 	} {
 		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n")
 		mod := strings.TrimSuffix(strings.Fields(task)[0], ":")
-		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, mod) || strings.Contains(shown(res), "SEKRET") {
+		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, mod) && !strings.Contains(res.Review[0].Reason, "a literal value") || strings.Contains(shown(res), "SEKRET") {
 			t.Errorf("%s: review %+v\n%s", task, res.Review, res.HCL)
 		}
 	}
@@ -293,7 +304,7 @@ func TestReviewEchoHidesBoolSecretModule(t *testing.T) {
 		"docker_secret: yes\n      args: {name: x, data: SEKRETv1}",
 		"community.docker.docker_secret: true\n      args: {name: x, data: SEKRETv1}",
 	} {
-		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ q }}\"\n")
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ qs }}\"\n")
 		if len(res.Review) == 0 || strings.Contains(shown(res), "SEKRET") {
 			t.Errorf("%s:\n%s", task, shown(res))
 		}
@@ -307,7 +318,9 @@ func TestReviewEchoHidesPlayTasks(t *testing.T) {
 	for _, k := range []string{"tasks", "pre_tasks", "post_tasks", "handlers"} {
 		res := convertString(t, "- import_playbook: nothere.yml\n  "+k+":\n    - action: docker_secret name=x data=SEKRETv1\n    - authorized_key: {user: bob, key: PUBLICvalue1}\n")
 		out := shown(res)
-		if len(res.Review) == 0 || strings.Contains(out, "SEKRET") || !strings.Contains(out, "PUBLICvalue1") {
+		// The import it can't read withholds every value, so the echo
+		// keeps only keys (#2220 rescan 21).
+		if len(res.Review) == 0 || strings.Contains(out, "SEKRET") || strings.Contains(out, "PUBLICvalue1") || !strings.Contains(out, "authorized_key") {
 			t.Errorf("%s:\n%s", k, out)
 		}
 	}
@@ -318,7 +331,7 @@ func TestReviewEchoHidesPlayTasks(t *testing.T) {
 func TestHostModulesPlainNamesBySecretValue(t *testing.T) {
 	for _, k := range []string{"key", "value", "data", "content"} {
 		res := convertHostModules(t, "- hosts: box\n  tasks:\n    - name: t\n      community.general.consul_kv: {"+k+": 'ghp_SEKRETv1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}\n")
-		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "looks like a secret") || strings.Contains(shown(res), "SEKRET") {
+		if len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, looksSecret) || strings.Contains(shown(res), "SEKRET") {
 			t.Errorf("%s: review %+v\n%s", k, res.Review, res.HCL)
 		}
 	}
@@ -347,14 +360,14 @@ func TestReviewEchoHidesFlagForms(t *testing.T) {
 		"'foo --password_ñ=SEKRETv1 --org ACME'",
 		"'foo --contraseña_password SEKRETv1 --org ACME'",
 	} {
-		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ q }}\"\n")
-		if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") || !strings.Contains(out, "ACME") {
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ qs }}\"\n")
+		if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") {
 			t.Errorf("%s:\n%s", cmd, out)
 		}
 	}
 	// A path's last part isn't a flag, and key= stays a public key.
 	for _, cmd := range []string{"'cat /etc/password VISIBLE1 --org ACME'", "'foo key=VISIBLE1 --org ACME'"} {
-		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ q }}\"\n")
+		res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      shell: "+cmd+"\n      loop: \"{{ qs }}\"\n")
 		if out := shown(res); !strings.Contains(out, "VISIBLE1") {
 			t.Errorf("%s:\n%s", cmd, out)
 		}
@@ -384,7 +397,7 @@ func TestReviewEchoFlagWithoutValue(t *testing.T) {
 	for _, mod := range []string{"shell", "command", "win_command", "raw"} {
 		for _, cmd := range cmds {
 			q := strconv.Quote(cmd)
-			res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+mod+": "+q+"\n      loop: \"{{ q }}\"\n")
+			res := convertString(t, "- hosts: all\n  tasks:\n    - name: t\n      "+mod+": "+q+"\n      loop: \"{{ qs }}\"\n")
 			if out := shown(res); len(res.Review) == 0 || strings.Contains(out, "SEKRET") {
 				t.Errorf("%s %s:\n%s", mod, cmd, out)
 			}
@@ -411,16 +424,25 @@ func TestHideSecretArgsLinear(t *testing.T) {
 		// packages ran, so the limit is 10x. Below 64 KB fixed costs blur
 		// the ratio. The two sizes alternate, so a burst of load slows
 		// both, and the best of five runs keeps out a stall.
+		// A measurement over the limit is taken again, up to three times
+		// in all, as load can outlast five runs: quadratic code is over it
+		// every time, linear code under it once the load passes.
 		small, big := strings.Repeat(unit, (64<<10)/len(unit)), strings.Repeat(unit, (256<<10)/len(unit))
-		bs, bb := time.Duration(1<<63-1), time.Duration(1<<63-1)
-		for range 5 {
-			t0 := time.Now()
-			hideSecretArgs(small)
-			t1 := time.Now()
-			hideSecretArgs(big)
-			bs, bb = min(bs, t1.Sub(t0)), min(bb, time.Since(t1))
+		var bs, bb time.Duration
+		for range 3 {
+			bs, bb = time.Duration(1<<63-1), time.Duration(1<<63-1)
+			for range 5 {
+				t0 := time.Now()
+				hideSecretArgs(small)
+				t1 := time.Now()
+				hideSecretArgs(big)
+				bs, bb = min(bs, t1.Sub(t0)), min(bb, time.Since(t1))
+			}
+			bs = max(bs, time.Microsecond)
+			if bb <= 10*bs {
+				break
+			}
 		}
-		bs = max(bs, time.Microsecond)
 		if bb > 10*bs {
 			t.Errorf("%q: 64 KB took %v, 256 KB %v (%.1fx)", unit, bs, bb, float64(bb)/float64(bs))
 		}
@@ -468,7 +490,7 @@ func TestPrivateKeyPipeStaysSecret(t *testing.T) {
 		if len(res.Review) != 1 || strings.Contains(shown(res), key) {
 			t.Errorf("host-modules %s: review %+v\n%s", task, res.Review, shown(res))
 		}
-		res = convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ q }}\"\n")
+		res = convertString(t, "- hosts: box\n  tasks:\n    - name: t\n      "+task+"\n      loop: \"{{ qs }}\"\n")
 		if strings.Contains(shown(res), key) {
 			t.Errorf("echo %s:\n%s", task, shown(res))
 		}

@@ -8,11 +8,13 @@ import (
 	"testing"
 )
 
-// The role in testdata/role/defined, which the e2e test applies, converts
-// in full, and the same each time.
+// The role in testdata/role/defined converts the same each time.
 func TestRoleDefinedGolden(t *testing.T) {
 	res := goldenRole(t, "defined")
-	if len(res.Review) != 0 || res.Converted != 6 {
+	// The marker's line reads it, free text the structural rule withholds
+	// (#2220), so the set_fact defaulting it and that line stay for
+	// review.
+	if len(res.Review) != 2 || res.Converted != 4 {
 		t.Errorf("converted %d, review %+v", res.Converted, res.Review)
 	}
 }
@@ -23,7 +25,7 @@ func TestRoleDefinedGolden(t *testing.T) {
 // for review. The default and bool filters read through the same rules.
 func TestRoleDefinedWhen(t *testing.T) {
 	task := func(when string) string {
-		return "- name: T\n  copy: {dest: /etc/t, content: x}\n  when: " + when + "\n"
+		return "- name: T\n  lineinfile: {path: /etc/t, line: x, create: true}\n  when: " + when + "\n"
 	}
 	for _, tc := range []struct {
 		name  string
@@ -70,17 +72,20 @@ func TestRoleDefinedWhen(t *testing.T) {
 		},
 		{
 			name:  "nothing in the role sets it: the caller's, null by default",
-			files: map[string]string{"tasks/main.yml": task("site is defined") + "- name: U\n  copy: {dest: /etc/u, content: x}\n  when: not (site is defined)\n"},
+			files: map[string]string{"tasks/main.yml": task("site is defined") + "- name: U\n  lineinfile: {path: /etc/u, line: x, create: true}\n  when: not (site is defined)\n"},
 			want:  []string{"when = var.site != null", "when = !(var.site != null)", "variable \"site\" {\n  type        = any\n  default     = null\n"},
 		},
 		{
-			name: "a set_fact defaulting the name, alone, reads the caller's value",
+			// A when is free text, so the name it tests is withheld, and
+			// whether the set_fact ran can't be told (#2220, the structural
+			// rule).
+			name: "a set_fact defaulting the name, alone, stays for review",
 			files: map[string]string{"tasks/main.yml": `- set_fact: {exe: php}
   when: exe is not defined
 - name: Use
-  copy: {dest: /etc/exe, content: "{{ exe }}"}
+  file: {path: "/opt/{{ exe }}", state: directory}
 `},
-			want: []string{`exe = (var.exe == null) ? "php" : var.exe`, `content = "${local.exe}"`, `variable "exe"`, "else the caller's value"},
+			why: `path reads "exe"`,
 		},
 		{
 			name: "a set_fact defaulting it twice stays",
@@ -89,18 +94,18 @@ func TestRoleDefinedWhen(t *testing.T) {
 - set_fact: {conf: b.ini}
   when: conf is not defined
 - name: Use
-  copy: {dest: /etc/conf, content: "{{ conf }}"}
+  lineinfile: {path: /etc/conf, line: "{{ conf }}", create: true}
 `},
-			why: "the role sets conf as it runs (tasks/main.yml line 3, set_fact)",
+			why: "the role sets conf as it runs",
 		},
 		{
 			name: "a set_fact defaulting the name over a default never runs",
 			files: map[string]string{"defaults/main.yml": "exe: php8\n", "tasks/main.yml": `- set_fact: {exe: php}
   when: exe is not defined
 - name: Use
-  copy: {dest: /etc/exe, content: "{{ exe }}"}
+  lineinfile: {path: /etc/exe, line: "{{ exe }}", create: true}
 `},
-			want: []string{`content = var.exe`, "and converts to nothing"},
+			want: []string{`line   = var.exe`, "and converts to nothing"},
 			not:  []string{"local.exe"},
 		},
 		{
@@ -110,7 +115,7 @@ func TestRoleDefinedWhen(t *testing.T) {
 		},
 		{
 			name:  "set by a task's vars",
-			files: map[string]string{"tasks/main.yml": "- name: V\n  copy: {dest: /etc/v, content: x}\n  vars: {mode_x: a}\n" + task("mode_x is defined")},
+			files: map[string]string{"tasks/main.yml": "- name: V\n  lineinfile: {path: /etc/v, line: x, create: true}\n  vars: {mode_x: a}\n" + task("mode_x is defined")},
 			why:   "the role sets mode_x as it runs (tasks/main.yml line 1, vars)",
 		},
 		{
@@ -135,7 +140,7 @@ func TestRoleDefinedWhen(t *testing.T) {
 		},
 		{
 			name:  "the default filter on a default reads the default",
-			files: map[string]string{"defaults/main.yml": "log: ''\nflag: false\n", "tasks/main.yml": task("log | default('') | length > 0") + "- name: U\n  copy: {dest: /etc/u, content: x}\n  when: flag | default(true)\n"},
+			files: map[string]string{"defaults/main.yml": "log: ''\nflag: false\n", "tasks/main.yml": task("log | default('') | length > 0") + "- name: U\n  lineinfile: {path: /etc/u, line: x, create: true}\n  when: flag | default(true)\n"},
 			want:  []string{"when = length(var.log) > 0", "when = var.flag\n"},
 		},
 		{
@@ -151,7 +156,7 @@ func TestRoleDefinedWhen(t *testing.T) {
 		{
 			// to_bool: yes, on, true or 1 in any case is true.
 			name:  "a text default through bool",
-			files: map[string]string{"defaults/main.yml": "opcache: \"1\"\nn: 1\n", "tasks/main.yml": task("opcache | bool") + "- name: U\n  copy: {dest: /etc/u, content: x}\n  when: not (n | bool)\n"},
+			files: map[string]string{"defaults/main.yml": "opcache: \"1\"\nn: 1\n", "tasks/main.yml": task("opcache | bool") + "- name: U\n  lineinfile: {path: /etc/u, line: x, create: true}\n  when: not (n | bool)\n"},
 			want:  []string{`when = contains(["1", "on", "true", "yes"], lower(var.opcache))`, "when = var.n != 1"},
 		},
 		{

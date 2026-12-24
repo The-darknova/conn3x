@@ -31,6 +31,7 @@ import (
 // for the same values, kept in jinja.ansible/<case>/ (see
 // testdata/role/README.md for how they were made).
 func TestTemplateMatchesAnsible(t *testing.T) {
+	noFreeTextRule(t)
 	res := goldenRole(t, "jinja")
 	if res.Converted != 24 || len(res.Review) != 0 {
 		t.Fatalf("converted %d, review %+v", res.Converted, res.Review)
@@ -286,7 +287,8 @@ func TestTemplateRefuses(t *testing.T) {
 		{"{% for s in sites %}{{ s.alias | indent(2) }}\n{% endfor %}", "{{ s.alias | indent(2) }}"},
 	} {
 		got, out := templateReason(t, defaults, c.tmpl)
-		if !strings.Contains(got, c.want) {
+		// Reasons leave a template's literals out (#2220 rescan 43).
+		if !strings.Contains(got, redactedText(c.want)) {
 			t.Errorf("%q: reason %q, want %q (template %q)", c.tmpl, got, c.want, out)
 		}
 	}
@@ -314,7 +316,8 @@ func TestTemplateNestedRefuses(t *testing.T) {
 		{"{{ cores }}\n", `refers to "cores" (templates/t.j2 line 1), which isn't a role variable`},
 	} {
 		got, out := templateReason(t, defaults, c.tmpl)
-		if !strings.Contains(got, c.want) {
+		// Reasons leave a template's literals out (#2220 rescan 43).
+		if !strings.Contains(got, redactedText(c.want)) {
 			t.Errorf("%q: reason %q, want %q (template %q)", c.tmpl, got, c.want, out)
 		}
 	}
@@ -381,6 +384,7 @@ func TestTemplateTranslates(t *testing.T) {
 // indents: Python's splitlines starts a line at each of these, which
 // Jinja's indent then indents, and the step splits only at \n.
 func TestIndentSeparators(t *testing.T) {
+	noFreeTextRule(t)
 	res := goldenRole(t, "jinja")
 	var cond hcl.Expression
 	for _, b := range parseHCL(t, res.Files["variables.tf"]).Blocks {
@@ -455,11 +459,20 @@ func TestTemplateFamilySrc(t *testing.T) {
 		if len(res.Review) > 0 {
 			got = res.Review[0].Reason
 		}
-		if !strings.Contains(got, c.want) {
+		// Reasons leave a template's literals out (#2220 rescan 43).
+		if !strings.Contains(got, redactedText(c.want)) {
 			t.Errorf("%q %q: got\n%s\nwant %q", c.when, c.files, got, c.want)
 		}
 		if c.files == "Debian RedHat" && string(res.Files["templates/t-RedHat.tftpl"]) != "RedHat ${name}\n" {
 			t.Errorf("t-RedHat.tftpl is %q", res.Files["templates/t-RedHat.tftpl"])
 		}
 	}
+}
+
+// noFreeTextRule turns the structural rule off for a test of how a
+// template's text translates, which needs the values it renders.
+func noFreeTextRule(t *testing.T) {
+	t.Helper()
+	freeTextRule = false
+	t.Cleanup(func() { freeTextRule = true })
 }

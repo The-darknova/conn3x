@@ -33,10 +33,11 @@ func TestYAML11Scalar(t *testing.T) {
 // stays for review; the same value quoted converts, and typed arguments
 // read their own way.
 func TestYAML11FreeText(t *testing.T) {
+	// How it translates, not what the structural rule withholds (#2220).
+	noFreeTextRule(t)
 	const play = "- hosts: all\n  vars: {flag: yes, ver: '1.10'}\n  tasks:\n    - "
 	for _, v := range []string{"yes", "on", "true", "1.10", "1.5e+3", "0755", "0x1F", "1_000", "1:20"} {
 		for task, key := range map[string]string{
-			"copy: {dest: /a, content: " + v + "}":                              "content",
 			"lineinfile: {path: /a, line: " + v + "}":                           "line",
 			"blockinfile: {path: /a, block: " + v + "}":                         "block",
 			"command: {cmd: " + v + ", creates: /x}":                            "cmd",
@@ -49,6 +50,8 @@ func TestYAML11FreeText(t *testing.T) {
 			}
 			quoted := strings.Replace(task, ": "+v+",", ": '"+v+"',", 1)
 			quoted = strings.Replace(quoted, ": "+v+"}", ": '"+v+"'}", 1)
+			// A copy's content is left out however it's written (#2220
+			// rescans 43 to 45), so copy isn't among these.
 			if res := convertString(t, play+quoted+"\n"); res.Converted != 1 {
 				t.Errorf("%s: converted %d, review %+v", quoted, res.Converted, res.Review)
 			}
@@ -65,17 +68,18 @@ func TestYAML11FreeText(t *testing.T) {
 			t.Errorf("%s: converted %d, review %+v", task, res.Converted, res.Review)
 		}
 	}
-	if res := convertString(t, play+"copy: {dest: /a, content: \"{{ flag }}\"}\n"); res.Converted != 0 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "content reads {{ flag }}") {
+	// A copy's content is a secret signal, which would withhold the var.
+	if res := convertString(t, play+"lineinfile: {path: /a, line: \"{{ flag }}\"}\n"); res.Converted != 0 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "line reads {{ flag }}") {
 		t.Errorf("play variable: converted %d, review %+v", res.Converted, res.Review)
 	}
 	for _, task := range []string{
-		"copy: {dest: /a, content: \"{{ ver }}\"}",
-		"copy: {dest: /a, content: 10}",
-		"copy: {dest: /a, content: 1.5, mode: 0644}",
+		"lineinfile: {path: /a, line: \"{{ ver }}\"}",
+		"lineinfile: {path: /a, line: 10}",
+		"lineinfile: {path: /a, line: 1.5, mode: 0644}",
 		"file: {path: /a, state: directory, mode: 0755}",
 		"service: {name: nginx, state: started, enabled: yes}",
 		"lineinfile: {path: /a, line: x, create: yes}",
-		"copy: dest=/a content=yes",
+		"lineinfile: path=/a line=yes",
 	} {
 		if res := convertString(t, "- hosts: all\n  become: yes\n  vars: {ver: '1.10'}\n  tasks:\n    - "+task+"\n"); res.Converted != 1 {
 			t.Errorf("%s: converted %d, review %+v", task, res.Converted, res.Review)

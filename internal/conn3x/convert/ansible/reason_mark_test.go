@@ -28,8 +28,10 @@ func TestReasonHidesMarks(t *testing.T) {
 			t.Errorf("NUL in reason %q", r.Reason)
 		}
 	}
-	if !strings.Contains(hcl, "${item.value}.j2 was not found") {
-		t.Errorf("want ${item.value}.j2 in reason:\n%s", hcl)
+	// A template's src is free text, so its loop's items are withheld
+	// first (#2220, the structural rule).
+	if !strings.Contains(hcl, "loops over items it reads") {
+		t.Errorf("want the loop's reason:\n%s", hcl)
 	}
 }
 
@@ -137,9 +139,11 @@ func TestLVMQuotedMarks(t *testing.T) {
 		"lvol size variable": {"lvol: { vg: data, lv: app, size: \"{{ item }}\" }", "lvm_logical_volume {", false},
 		"lvol size unit":     {"lvol: { vg: data, lv: app, size: \"{{ item }}g\" }", "lvm_logical_volume {", false},
 		"lvol bad size text": {"lvol: { vg: data, lv: app, size: \"{{ item }}q\" }", `size "${item.value}q" must be a size`, true},
-		"lvol bad name text": {"lvol: { vg: data, lv: \"{{ item }}/x\", size: 1g }", `name "${item.value}/x"`, true},
+		// A name with more than one value's shape is free text, so its
+		// loop's items are withheld first (#2220).
+		"lvol bad name text": {"lvol: { vg: data, lv: \"{{ item }}/x\", size: 1g }", `loops over items it reads`, true},
 		"lvg name variable":  {"lvg: { vg: \"{{ item }}\", pvs: [/dev/sdb] }", "lvm_volume_group {", false},
-		"lvg bad name text":  {"lvg: { vg: \"{{ item }} x\", pvs: [/dev/sdb] }", `name "${item.value} x"`, true},
+		"lvg bad name text":  {"lvg: { vg: \"{{ item }} x\", pvs: [/dev/sdb] }", `loops over items it reads`, true},
 		// A bad literal argument beside a marked one is the one named.
 		// A literal equal to another argument's fill keeps its own text (#2056).
 		"lvol literal size like vg fill":   {"lvol: { vg: \"{{ item }}\", lv: app, size: conn3xvg }", `size "conn3xvg" must be a size`, true},

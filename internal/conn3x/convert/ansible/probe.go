@@ -147,6 +147,16 @@ func (c *converter) findProbes(tasks []taskAt, vars map[string]string) {
 // probeBlocks, or, late, into the circuit's probe block, or says why it
 // can't.
 func (c *converter) probe(t taskAt, m map[string]*yaml.Node, vars map[string]string, late bool) string {
+	// The gate first, before any reason that could quote an argument
+	// (#2220 rescan 45).
+	if _, pargs := taskModule(m); argsTrip(moduleKey(m), m, pargs) != "" {
+		c.gateTrip(t.node)
+		return argsTrip(moduleKey(m), m, pargs)
+	}
+	if why := freeLoopItems(m); why != "" {
+		c.leaveArgsOut(t.node)
+		return why
+	}
 	for _, k := range sortedKeys(m) {
 		switch {
 		case k == "when":
@@ -271,6 +281,12 @@ func (c *converter) probe(t taskAt, m map[string]*yaml.Node, vars map[string]str
 	// Ansible stops the play on a non-zero exit unless the task says
 	// otherwise; the data source doesn't, so a postcondition does.
 	// A stat probe's test exits 1 for a missing path, which isn't a failure.
+	// The one gate every written step passes (secretGate).
+	_, pargs := taskModule(m)
+	if why := secretGate(moduleKey(m), m, pargs, nil, []string{cmd}); why != "" {
+		c.gateTrip(t.node)
+		return why
+	}
 	p := &probe{mayFail: m["failed_when"] != nil, stat: mod == "stat", late: late, guarded: m["when"] != nil, cmd: cmd, stops: !quiet, gaps: gaps}
 	c.role.probes[name] = p
 	if late {

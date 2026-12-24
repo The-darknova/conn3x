@@ -5,6 +5,7 @@ package ansible
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	shellwords "github.com/mattn/go-shellwords"
 	"golang.org/x/text/unicode/norm"
@@ -46,11 +48,13 @@ type Inventory struct {
 	// beside the inventory set, which outrank the inventory file's own.
 	dirGroupVars map[string]map[string]string
 	dirHostVars  map[string]map[string]string
-	order        []string      // hosts in the order the file first names them
-	vaultFiles   []string      // group_vars and host_vars files encrypted whole, left unread
-	vault        []VaultSecret // decrypt Ansible Vault data, when any are set
-	runScripts   bool          // run executable files as inventory scripts
-	notify       io.Writer     // where to say each script is about to run
+	order        []string            // hosts in the order the file first names them
+	vaultFiles   []string            // group_vars and host_vars files encrypted whole, left unread
+	vault        []VaultSecret       // decrypt Ansible Vault data, when any are set
+	runScripts   bool                // run executable files as inventory scripts
+	dir          string              // the inventory's directory, with its group_vars/ and host_vars/
+	defs         []map[string]string // every definition as read, before precedence
+	notify       io.Writer           // where to say each script is about to run
 }
 
 type groupDef struct {
@@ -105,6 +109,29 @@ func ReadInventoryRunningScripts(path string, secrets []VaultSecret, notify io.W
 }
 
 func readInventory(path string, secrets []VaultSecret, runScripts bool, notify io.Writer) (*Inventory, error) {
+	inv, err := readInventoryText(path, secrets, runScripts, notify)
+	// An error quotes a host's or a group's name, which can hold a secret,
+	// as a URL with a password does: it's redacted as a reason is (#2220
+	// rescan 48).
+	if err != nil {
+		if r := redactedWords(err.Error()); r != err.Error() {
+			return nil, redactedError{r, err}
+		}
+	}
+	return inv, err
+}
+
+// redactedError is an error whose text is redacted, wrapping the one it
+// came from.
+type redactedError struct {
+	text string
+	err  error
+}
+
+func (e redactedError) Error() string { return e.text }
+func (e redactedError) Unwrap() error { return e.err }
+
+func readInventoryText(path string, secrets []VaultSecret, runScripts bool, notify io.Writer) (*Inventory, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -113,12 +140,25 @@ func readInventory(path string, secrets []VaultSecret, runScripts bool, notify i
 	dir := filepath.Dir(path)
 	if info.IsDir() {
 		dir = path
+	}
+	inv.dir = dir
+	if info.IsDir() {
 		err = inv.readDir(path, map[string]bool{})
 	} else {
 		err = inv.readFile(path)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// A group's or a host's name names its group_vars or host_vars file,
+	// which a path separator or a dot name would lead out of (#2220
+	// rescan 36).
+	for _, m := range []map[string]bool{setOf(slices.Collect(maps.Keys(inv.groups))), setOf(slices.Collect(maps.Keys(inv.hostVars)))} {
+		for name := range m {
+			if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+				return nil, fmt.Errorf("%s: %q has a path in its name, which would read vars files outside group_vars and host_vars; rename it", path, name)
+			}
+		}
 	}
 	// depth follows children up to their parents, so a loop would never end.
 	for name := range inv.groups {
@@ -213,7 +253,11 @@ func (inv *Inventory) readFile(path string) error {
 
 // readInventoryFile reads one INI, YAML or JSON inventory file into inv.
 func (inv *Inventory) readInventoryFile(path string) error {
-	src, err := os.ReadFile(path)
+	// Ansible's toml plugin reads one, where INI would read it wrong.
+	if strings.EqualFold(filepath.Ext(path), ".toml") {
+		return fmt.Errorf("%s is a TOML inventory, which the converter doesn't read; list the hosts in an INI or YAML file instead", path)
+	}
+	src, err := convert.ReadRegular(nil, path)
 	if err != nil {
 		return err
 	}
@@ -236,6 +280,11 @@ func (inv *Inventory) readInventoryFile(path string) error {
 	ext := filepath.Ext(path)
 	switch ext {
 	case "", ".yml", ".yaml", ".json":
+		// Ansible's yaml plugin reads one document; a file of several it
+		// reads as INI, which the converter wouldn't (#2220 rescan 36).
+		if docs := yamlDocs(src); docs > 1 || moreDocs(src) {
+			return fmt.Errorf("%s has more than one YAML document; an inventory file has one", path)
+		}
 		var doc yaml.Node
 		err = inv.parse(src, &doc)
 		// Keep YAML errors when the root or the first group header identifies YAML.
@@ -338,12 +387,13 @@ func (inv *Inventory) readVarsDir(root *os.Root, top, name string) (map[string]m
 	}
 	out := map[string]map[string]string{}
 	add := func(name, rel string) error {
-		ext := path.Ext(rel)
+		// By any case, as a case-insensitive file system finds web.YML.
+		ext := strings.ToLower(path.Ext(rel))
 		if ext != "" && ext != ".yml" && ext != ".yaml" && ext != ".json" {
 			return nil
 		}
 		path := filepath.Join(top, filepath.FromSlash(rel))
-		src, err := root.ReadFile(rel)
+		src, err := convert.ReadRegular(root, rel)
 		if convert.LinkOut(err) {
 			linkOut(rel)
 			return nil
@@ -370,11 +420,17 @@ func (inv *Inventory) readVarsDir(root *os.Root, top, name string) (map[string]m
 		if len(doc.Content) == 0 {
 			return nil
 		}
-		for k, v := range mapping(doc.Content[0]) {
-			if v = deref(v); v.Kind == yaml.ScalarNode && v.Value != vaultMark {
-				out[name][k] = v.Value
+		// pairs merges in a YAML merge key's mappings (#2220 rescan 32).
+		file := map[string]string{}
+		for _, kv := range pairs(doc.Content[0]) {
+			if v := deref(kv[1]); v.Kind == yaml.ScalarNode && v.Value != vaultMark {
+				out[name][kv[0].Value] = v.Value
+				file[kv[0].Value] = v.Value
+			} else if v != nil && v.Kind != yaml.ScalarNode {
+				file[kv[0].Value] = valueText(v) // a list's or a map's text
 			}
 		}
+		inv.defs = append(inv.defs, file) // each file's, whichever wins
 		return nil
 	}
 	for _, e := range entries {
@@ -452,6 +508,25 @@ func (inv *Inventory) decryptInline(n *yaml.Node) error {
 // Ansible Vault, whose values the inventory leaves unset.
 func (inv *Inventory) VaultFiles() []string { return inv.vaultFiles }
 
+// Definitions are every set of variables the inventory defines: each
+// host's, each group's, and each group_vars and host_vars file's or
+// directory's, before any precedence picks one.
+func (inv *Inventory) Definitions() []map[string]string {
+	out := slices.Clone(inv.defs)
+	for _, h := range slices.Sorted(maps.Keys(inv.hostVars)) {
+		out = append(out, inv.hostVars[h])
+	}
+	for _, g := range slices.Sorted(maps.Keys(inv.groups)) {
+		out = append(out, inv.groups[g].vars)
+	}
+	for _, m := range []map[string]map[string]string{inv.dirGroupVars, inv.dirHostVars} {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			out = append(out, m[k])
+		}
+	}
+	return out
+}
+
 // descends reports whether target is below name in the group tree.
 func (inv *Inventory) descends(name, target string, seen map[string]bool) bool {
 	if seen[name] {
@@ -476,6 +551,7 @@ func (inv *Inventory) group(name string) *groupDef {
 }
 
 func (inv *Inventory) addHost(group, pattern string, vars map[string]string) error {
+	inv.defs = append(inv.defs, maps.Clone(vars))
 	pattern, port := splitHostPort(pattern)
 	names, err := expandRange(pattern)
 	if err != nil {
@@ -616,6 +692,17 @@ var iniSectionHeader = regexp.MustCompile(`^\[([^:\]\s]+)(?::(\w+))?\]\s*(?:#.*)
 var iniChildName = regexp.MustCompile(`^([^:\]\s]+)\s*(?:#.*)?$`)
 
 func (inv *Inventory) readINI(src string) error {
+	// Ansible's ini plugin splits lines and strips them as Python does, at
+	// and of more characters than a line feed and a space: a file with
+	// any of them is refused (#2220 rescan 35).
+	for i, r := range src {
+		if r == '\r' && strings.HasPrefix(src[i:], "\r\n") || r == ' ' || r == '\t' || r == '\n' {
+			continue
+		}
+		if r == '\r' || unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f {
+			return fmt.Errorf("line %d has %U, which Ansible reads as a line break or a space where the converter doesn't; use only spaces, tabs and line feeds", strings.Count(src[:i], "\n")+1, r)
+		}
+	}
 	section, kind := "ungrouped", ""
 	// As Ansible's ini plugin does, a group is defined by a [name] or
 	// [name:children] section anywhere in the file, and a [name:vars]
@@ -660,6 +747,7 @@ func (inv *Inventory) readINI(src string) error {
 				return fmt.Errorf("line %d: expected key=value", n)
 			}
 			inv.group(section).vars[strings.TrimSpace(k)] = unquote(strings.TrimSpace(v))
+			inv.defs = append(inv.defs, map[string]string{strings.TrimSpace(k): unquote(strings.TrimSpace(v))})
 		case "children":
 			matches := iniChildName.FindStringSubmatch(line)
 			if matches == nil {
@@ -749,6 +837,9 @@ func (inv *Inventory) readYAML(root *yaml.Node) error {
 			return fmt.Errorf("the top level must be a mapping of group names, such as all:, not %s", yamlNodeKind(root))
 		}
 	}
+	if hasMergeKey(root) {
+		return fmt.Errorf("the top level merges in groups with a YAML merge key, which the converter doesn't follow; write the groups out")
+	}
 	m := mapping(root)
 	// A plugin config, such as amazon.aws.aws_ec2's, is a program for
 	// Ansible to run, not hosts, so its keys would read as empty groups.
@@ -773,6 +864,9 @@ func (inv *Inventory) yamlGroup(name string, node *yaml.Node) error {
 			inv.Warnings = append(inv.Warnings, fmt.Sprintf("group %q is %s, not a mapping of hosts, vars and children, so it was skipped", name, yamlNodeKind(node)))
 			return nil
 		}
+	}
+	if hasMergeKey(node) {
+		return fmt.Errorf("group %q merges in keys with a YAML merge key, which the converter doesn't follow; write them out", name)
 	}
 	g := inv.group(name)
 	m := mapping(node)
@@ -801,15 +895,19 @@ func (inv *Inventory) yamlGroup(name string, node *yaml.Node) error {
 	}
 	for host, hv := range hosts {
 		vars := map[string]string{}
-		for k, v := range mapping(hv) {
-			vars[k] = scalar(deref(v))
+		def := map[string]string{}
+		for _, kv := range pairs(hv) {
+			vars[kv[0].Value] = scalar(deref(kv[1]))
+			def[kv[0].Value] = valueText(kv[1]) // a map's or list's text ties too
 		}
+		inv.defs = append(inv.defs, def)
 		if err := inv.addHost(name, host, vars); err != nil {
 			return err
 		}
 	}
 	for k, v := range groupVars {
 		g.vars[k] = scalar(deref(v))
+		inv.defs = append(inv.defs, map[string]string{k: valueText(v)})
 	}
 	for child, cn := range children {
 		g.children = append(g.children, child)
@@ -833,7 +931,11 @@ func yamlGroupEntries(group, key string, n *yaml.Node) (map[string]*yaml.Node, e
 	}
 	switch {
 	case n.Kind == yaml.MappingNode:
-		return mapping(n), nil
+		out := map[string]*yaml.Node{}
+		for _, kv := range pairs(n) {
+			out[kv[0].Value] = kv[1]
+		}
+		return out, nil
 	case n.Kind == yaml.ScalarNode && (n.Tag == "!!null" || n.Value == ""):
 		return nil, nil
 	case n.Kind == yaml.ScalarNode:
@@ -1098,4 +1200,50 @@ func (inv *Inventory) AddHost(group, host string, vars map[string]string) {
 			hv[k] = v
 		}
 	}
+}
+
+// setOf is the set of names.
+func setOf(names []string) map[string]bool {
+	m := map[string]bool{}
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// yamlDocs counts the YAML documents in src, as far as it parses.
+func yamlDocs(src []byte) int {
+	dec := yaml.NewDecoder(bytes.NewReader(src))
+	n := 0
+	for {
+		var d yaml.Node
+		if dec.Decode(&d) != nil {
+			return n
+		}
+		n++
+	}
+}
+
+// moreDocs reports whether src ends a YAML document with ... or starts
+// another with --- after content, whatever follows parses as: Ansible
+// would read the file another way (#2220 rescan 37).
+func moreDocs(src []byte) bool {
+	content := false
+	// Every line break PyYAML knows, not \n alone (#2220 rescan 38).
+	lines := strings.FieldsFunc(string(src), func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+	})
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		switch {
+		case t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "%") && !content:
+		case t == "..." || strings.HasPrefix(t, "...") && unicode.IsSpace(rune(t[3])):
+			return true
+		case strings.HasPrefix(t, "---") && content:
+			return true
+		default:
+			content = true
+		}
+	}
+	return false
 }

@@ -678,7 +678,7 @@ func (in *input) render(key, s string) string {
 		in.fail(key + " is encrypted with Ansible Vault, which the converter can't read. Move the secret to a SOPS file, such as with ansible-vault view <file> | sops -e --input-type yaml --output-type yaml --age <recipient> /dev/stdin > secrets.sops.yaml, and read it with ephemeral \"conn3x_secrets\" into a write-only argument")
 	}
 	if strings.Contains(out, secretMark) {
-		in.fail(key + " uses a secret the play or inventory sets, which the converter doesn't write into the circuit; pass it to a write-only argument from a sensitive variable")
+		in.fail(key + " uses a value the converter withholds, a secret the play or inventory sets or one that free text, as a command line, a URL or a template, reads, so it doesn't write it into the circuit; set it yourself, a secret from a sensitive variable into a write-only argument")
 	}
 	if strings.Contains(out, "{{") || strings.Contains(out, "{%") {
 		in.fail(key + " uses a Jinja expression the converter can't translate" + jinjaWhy(out))
@@ -873,6 +873,11 @@ func (in *input) local(sub, name string) string {
 			return filepath.ToSlash(p)
 		}
 	}
+	// A name like key=value could be a value, as script: password=x is
+	// a file's name only to Ansible: it isn't quoted (#2220 rescan 43).
+	if strings.Contains(name, "=") {
+		name = "the file it names"
+	}
 	if in.role != nil {
 		in.fail(fmt.Sprintf("%s was not found in the role's %s/", name, sub))
 	} else {
@@ -935,10 +940,13 @@ func (c *converter) readMax(p string, max int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.spent != nil && slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), isGit) {
+		c.spent.git = true
+	}
 	var b []byte
 	if max == 0 {
-		b, err = root.ReadFile(rel)
-	} else if f, oerr := root.Open(rel); oerr != nil {
+		b, err = convert.ReadRegular(root, rel)
+	} else if f, oerr := convert.OpenRegular(root, rel); oerr != nil {
 		err = oerr
 	} else {
 		// Read to one byte past max, not by a size taken first, which
@@ -993,6 +1001,41 @@ func (c *converter) glob(dir, pattern string) []string {
 // or role's directory, as c.path gives them, through c.root: a link on the
 // way out of it is noted as readFile notes one, and not walked.
 func (c *converter) walkFiles(rel string) []string {
+	// Each play asks again; the disk doesn't change between them. The
+	// links out it finds are found again too.
+	if w, ok := c.walkMemo[rel]; ok {
+		for _, l := range w.links {
+			if c.linksOut == nil {
+				c.linksOut = map[string]bool{}
+			}
+			c.linksOut[l] = true
+		}
+		return w.files
+	}
+	prev := c.linksOut
+	c.linksOut = nil
+	r := c.walkFilesOnce(rel)
+	links := slices.Collect(maps.Keys(c.linksOut))
+	for _, l := range links {
+		if prev == nil {
+			prev = map[string]bool{}
+		}
+		prev[l] = true
+	}
+	c.linksOut = prev
+	if c.walkMemo == nil {
+		c.walkMemo = map[string]walked{}
+	}
+	c.walkMemo[rel] = walked{r, links}
+	return r
+}
+
+// walked is what walkFiles found under a path: its files, and the links
+// out of the directory.
+type walked struct{ files, links []string }
+
+// walkFilesOnce is walkFiles, walked.
+func (c *converter) walkFilesOnce(rel string) []string {
 	root, dir := c.root, c.rootDir
 	if root == nil {
 		var err error
@@ -1596,6 +1639,11 @@ func templateModule(in *input) ([]step, string) {
 	name, d := in.defaultArg("src")
 	if d == nil || d.boolean || d.number || in.role.computed[name] != "" || strings.ContainsAny(d.value, "{}~") {
 		name = ""
+	}
+	// One the role withholds, the no_log gate's every default too, would
+	// print its value in the step and the variable's description.
+	if name != "" && (in.role.secrets[name] > 0 || in.role.secretVia[name]) {
+		return nil, "renders a template named by a role default the converter withholds, whose name would show its value; set src to the template's path"
 	}
 	// src named by the host's family, as memcached-{{ ansible_facts.os_family }}.conf.j2,
 	// is one template per family, each converted, and the step picks by family.
@@ -4033,7 +4081,7 @@ func zfsModule(in *input) ([]step, string) {
 		}
 		attrs = append(attrs, attr{key: "properties", val: cty.MapVal(vals)})
 	}
-	notes = append(notes, "Ansible's zfs makes missing parent datasets with zfs create -p; zfs_dataset doesn't, so a parent needs a step of its own before this one.")
+	notes = append(notes, "Ansible's zfs makes missing parent datasets, as zfs create does with its p flag; zfs_dataset doesn't, so a parent needs a step of its own before this one.")
 	return one("zfs_dataset", attrs, notes...)
 }
 
@@ -4470,7 +4518,8 @@ func commandArgvLine(in *input) (string, string) {
 		}
 		w := in.render("argv", e.Value)
 		if expand && expandsInArgv(w) {
-			return "", "has " + w + " in argv, which Ansible expands before running and a quoted argument wouldn't; write it in a shell step or set expand_argument_vars: false"
+			// The word isn't quoted: it could be a secret (#2220 rescan 45).
+			return "", "has a ~ or a $ in an argument in argv, which Ansible expands before running and a quoted argument wouldn't; write it in a shell step or set expand_argument_vars: false"
 		}
 		words = append(words, shellQuote(w))
 	}
@@ -4518,11 +4567,11 @@ func (in *input) commandWordsLine(cmd string) (string, string) {
 	for i, w := range words {
 		segs := marks.Split(string(w.text), -1)
 		if expand && strings.HasPrefix(segs[0], "~") {
-			return "", "has an argument starting with ~, " + string(w.text) + ", which Ansible's command module expands to a home directory and a quoted argument wouldn't; write the path out, or set expand_argument_vars: false"
+			return "", "has an argument starting with ~, which Ansible's command module expands to a home directory and a quoted argument wouldn't; write the path out, or set expand_argument_vars: false"
 		}
 		for j, seg := range segs {
 			if expand && (argVar.MatchString(seg) || j < len(w.marks) && strings.HasSuffix(seg, "$")) {
-				return "", "has a $ in an argument, " + readableReason(string(w.text)) + ", which Ansible's command module expands from the environment on the host and a quoted argument wouldn't; write the value out, or set expand_argument_vars: false"
+				return "", "has a $ in an argument, which Ansible's command module expands from the environment on the host and a quoted argument wouldn't; write the value out, or set expand_argument_vars: false"
 			}
 		}
 		if len(w.marks) == 0 {

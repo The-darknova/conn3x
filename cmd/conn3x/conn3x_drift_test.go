@@ -128,7 +128,7 @@ func TestRunConvertExitCodes(t *testing.T) {
 	if code := runConvert("../../internal/conn3x/convert/ansible/testdata/web/site.yml", "", "", false, &out, &errOut); code != 3 {
 		t.Fatalf("exit %d, want 3:\n%s", code, errOut.String())
 	}
-	if !strings.Contains(errOut.String(), "Converted 11 tasks. 1 thing needs you") || !strings.Contains(out.String(), `circuit "web_servers"`) {
+	if !strings.Contains(errOut.String(), "Converted 9 tasks. 3 things need you") || !strings.Contains(out.String(), `circuit "web_servers"`) {
 		t.Fatalf("stdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
 	}
 	if code := runConvert("nope.yml", "", "", false, &out, &errOut); code != 1 {
@@ -139,8 +139,10 @@ func TestRunConvertExitCodes(t *testing.T) {
 func TestRunConvertWithInventory(t *testing.T) {
 	var out, errOut strings.Builder
 	runConvert("../../internal/conn3x/convert/ansible/testdata/web/site.yml", "../../internal/conn3x/convert/ansible/testdata/inv/hosts.ini", "", false, &out, &errOut)
-	if !strings.Contains(out.String(), `web1 = "203.0.113.10"`) {
-		t.Fatalf("inventory not used:\n%s\n%s", out.String(), errOut.String())
+	// An inventory is a secret signal: its addresses are withheld, and
+	// the play's hosts left for you to set (#2220, the blunt rule).
+	if strings.Contains(out.String(), "203.0.113.10") || !strings.Contains(errOut.String(), "inventory addresses the converter withholds") {
+		t.Fatalf("inventory values not withheld:\n%s\n%s", out.String(), errOut.String())
 	}
 	if code := runConvert("../../internal/conn3x/convert/ansible/testdata/web/site.yml", "missing.ini", "", false, &out, &errOut); code != 1 {
 		t.Fatalf("missing inventory exited %d", code)

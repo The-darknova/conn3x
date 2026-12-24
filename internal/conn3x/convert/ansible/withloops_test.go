@@ -84,6 +84,8 @@ func TestWithItemsDefaulted(t *testing.T) {
 
 // Every with_ form the converter can't keep exact says why.
 func TestWithLoopReasons(t *testing.T) {
+	// How it translates, not what the structural rule withholds (#2220).
+	noFreeTextRule(t)
 	probe := "- command: list\n  register: found\n  changed_when: false\n"
 	for name, c := range map[string]struct {
 		files map[string]string
@@ -96,7 +98,7 @@ func TestWithLoopReasons(t *testing.T) {
 		"filters": {map[string]string{"defaults/main.yml": "exports: []\n", "tasks/main.yml": "- file: {path: \"{{ item }}\", state: directory}\n  with_items: \"{{ exports | map('split') | map('first') | unique }}\"\n"},
 			"loops over exports through map('split'), map('first') and unique"},
 		"maps with jinja": {map[string]string{"defaults/main.yml": "home: /srv\nopts:\n  - {name: a, value: \"{{ home }}\"}\n", "tasks/main.yml": "- lineinfile: {path: /etc/x, line: \"{{ item.name }}={{ item.value }}\"}\n  with_items: \"{{ opts }}\"\n"},
-			"loops over opts, a role default whose items are maps with Jinja in them, such as \"{{ home }}\""},
+			"loops over opts, a role default whose items are maps with Jinja in them, and the converter"},
 		"vars list": {map[string]string{"vars/Debian.yml": "ports:\n  - {line: a}\n", "tasks/main.yml": "- lineinfile: {path: /etc/x, line: \"{{ item.line }}\"}\n  with_items: \"{{ ports }}\"\n"},
 			"loops over ports, a list from vars/Debian.yml, and the converter loops over a list from vars/ only when its items are plain values"},
 		"unknown": {map[string]string{"tasks/main.yml": "- file: {path: \"{{ item }}\", state: directory}\n  with_items: \"{{ dirs }}\"\n"},

@@ -12,36 +12,36 @@ circuit "famincl" {
     become           = var.ssh_become
   }
 
-  # TODO(convert): Set mode if this file isn't meant to be 0644. The task set none, so Ansible left a file that was already there as it was; this step sets 0644.
   step "debian_setup" {
     when = local.os_family[each.key] == "debian"
-    file {
-      path    = "/etc/famincl-debian"
-      content = "debian\n"
+    line {
+      path   = "/etc/famincl-debian"
+      create = true
+      line   = "debian"
     }
   }
 
-  # TODO(convert): Set mode if this file isn't meant to be 0644. The task set none, so Ansible left a file that was already there as it was; this step sets 0644.
   step "red_hat_setup" {
     when = local.os_family[each.key] == "redhat"
-    file {
-      path    = "/etc/famincl-redhat"
-      content = "redhat\n"
+    line {
+      path   = "/etc/famincl-redhat"
+      create = true
+      line   = "redhat"
     }
   }
 
-  # TODO(convert): Set mode if this file isn't meant to be 0644. The task set none, so Ansible left a file that was already there as it was; this step sets 0644.
   step "debian_extra" {
     when = local.os_family[each.key] == "debian"
-    file {
-      path    = "/etc/famincl-extra"
-      content = "extra\n"
+    line {
+      path   = "/etc/famincl-extra"
+      create = true
+      line   = "extra"
     }
   }
 
   # TODO(convert): This task (tasks/main.yml line 8) includes setup-Archlinux.yml with a when no Debian or Red Hat family host meets, so none of it would run.
-  #   - include_tasks: setup-Archlinux.yml
-  #     when: ansible_facts.os_family == 'Archlinux'
+  #   - include_tasks: (secret left out; see the playbook)
+  #     when: (secret left out; see the playbook)
 }
 
 # Each host's OS family, for the values the role loads per family. A host

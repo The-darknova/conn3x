@@ -53,15 +53,20 @@ func TestConvertNetworkResources(t *testing.T) {
 	}
 }
 
-// A play variable is filled in before the name is checked, so a bad value
-// is caught too, and a good one converts.
+// The name is checked, so a bad one stays for review and a good one
+// converts. A play variable in it is a secret signal, as eos_hostname's
+// argspec has suboptions it hides, so the play's vars are withheld
+// (#2220 rescan 40).
 func TestConvertNetworkHostnameFromAVariable(t *testing.T) {
 	for value, converted := range map[string]int{"leaf1": 1, "leaf_1": 0} {
-		play := strings.Replace(netPlay, "  tasks:\n", "  vars: {name: "+value+"}\n  tasks:\n", 1)
-		res := convertString(t, play+"    - arista.eos.eos_hostname: {config: {hostname: '{{ name }}'}}\n")
+		res := convertString(t, netPlay+"    - arista.eos.eos_hostname: {config: {hostname: '"+value+"'}}\n")
 		if res.Converted != converted {
 			t.Errorf("%s: converted %d, review %q:\n%s", value, res.Converted, reasons(res), res.HCL)
 		}
+	}
+	play := strings.Replace(netPlay, "  tasks:\n", "  vars: {name: leaf1}\n  tasks:\n", 1)
+	if res := convertString(t, play+"    - arista.eos.eos_hostname: {config: {hostname: '{{ name }}'}}\n"); res.Converted != 0 || strings.Contains(string(res.HCL), "leaf1") {
+		t.Errorf("the play var was written: review %q:\n%s", reasons(res), res.HCL)
 	}
 }
 
@@ -137,8 +142,8 @@ func TestConvertNetworkRoutesAndUsers(t *testing.T) {
 			"ios_static_route {", `prefix    = "2001:db8:20::/48"`},
 		"arista.eos.eos_static_routes: {config: [{address_families: [{afi: ipv4, routes: [{dest: 10.20.0.0/16, next_hops: [{forward_router_address: 192.0.2.1, admin_distance: 200}]}]}]}], state: replaced}": {
 			"eos_static_route {", `prefix    = "10.20.0.0/16"`, "distance  = 200"},
-		"arista.eos.eos_user: {name: ops, role: network-admin, privilege: 15, sshkey: 'ssh-ed25519 AAAA ops'}": {
-			"eos_user {", `role      = "network-admin"`, "privilege = 15", `ssh_key   = "ssh-ed25519 AAAA ops"`},
+		"arista.eos.eos_user: {name: ops, role: network-admin, privilege: 15}": {
+			"eos_user {", `role      = "network-admin"`, "privilege = 15"},
 		"junipernetworks.junos.junos_user: {name: alice, role: operator}": {"junos_user {", `class = "operator"`},
 		"cisco.ios.ios_user: {name: ops, privilege: 15, view: netops, sshkey: ['ssh-rsa AAAA ops'], purge_keys: true, password_type: secret}": {
 			"ios_user {", "privilege = 15", `view      = "netops"`, `ssh_keys  = ["ssh-rsa AAAA ops"]`},
@@ -160,7 +165,7 @@ func TestConvertNetworkRoutesAndUsers(t *testing.T) {
 	}
 
 	// A configured_password becomes a TODO, and its value isn't copied.
-	res := convertString(t, netPlay+"    - arista.eos.eos_user: {name: ops, role: network-admin, configured_password: Hunter2-secret}\n")
+	res := convertString(t, netPlay+"    - arista.eos.eos_user: {name: ops, role: network-admin, configured_password: '{{ pw }}'}\n")
 	if hcl := string(res.HCL); strings.Contains(hcl, "Hunter2") || !strings.Contains(hcl, "TODO(convert): Set password_wo") {
 		t.Errorf("configured_password:\n%s", hcl)
 	}
@@ -185,19 +190,25 @@ func TestConvertNetworkRoutesAndUsers(t *testing.T) {
 		"cisco.ios.ios_static_routes: {config: [{address_families: [{afi: ipv4, routes: [{dest: 0.0.0.0/0, next_hops: [{interface: Null0}]}]}]}], state: replaced}":                                                                                               "sets interface",
 		"cisco.ios.ios_static_routes: {config: [{address_families: [{afi: ipv4, routes: [{dest: 0.0.0.0/0, next_hops: [{forward_router_address: 192.0.2.1, distance_metric: 1}, {forward_router_address: 192.0.2.2, distance_metric: 5}]}]}]}], state: replaced}": "different distance_metric",
 		"arista.eos.eos_static_routes: {config: [{address_families: [{afi: ipv4, routes: [{dest: 10.0.0.1/8, next_hops: [{forward_router_address: 192.0.2.1}]}]}]}], state: replaced}":                                                                            "host bits",
-		"junipernetworks.junos.junos_user: {name: alice}":                                        "has no role",
-		"cisco.ios.ios_user: {name: ops, privilege: 15, sshkey: 'ssh-ed25519 AAAA ops'}":         "set purge_keys: true",
-		"cisco.ios.ios_user: {name: ops, configured_password: x, password_type: password}":       "password_type password",
-		"cisco.ios.ios_user: {name: ops, sshkey: [a, b, c], purge_keys: true}":                   "at most two keys",
-		"cisco.ios.ios_user: {name: ops, nopassword: true}":                                      "sets nopassword",
-		"cisco.ios.ios_user: {name: ops, hashed_password: {type: 9, value: x}}":                  "sets hashed_password",
-		"vyos.vyos.vyos_user: {name: alice, encrypted_password: '$6$x'}":                         "sets encrypted_password",
-		"vyos.vyos.vyos_user: {name: alice, configured_password: x, update_password: on_create}": "update_password: on_create",
+		"junipernetworks.junos.junos_user: {name: alice}":                                                 "has no role",
+		"cisco.ios.ios_user: {name: ops, privilege: 15, sshkey: 'ssh-ed25519 AAAA ops'}":                  "set purge_keys: true",
+		"cisco.ios.ios_user: {name: ops, configured_password: '{{ pw }}', password_type: password}":       "password_type password",
+		"cisco.ios.ios_user: {name: ops, sshkey: [a, b, c], purge_keys: true}":                            "at most two keys",
+		"cisco.ios.ios_user: {name: ops, nopassword: true}":                                               "sets nopassword",
+		"cisco.ios.ios_user: {name: ops, hashed_password: {type: 9, value: '{{ pw }}'}}":                  "gives hashed_password a literal value",
+		"vyos.vyos.vyos_user: {name: alice, encrypted_password: '$6$x'}":                                  "looks like it holds a secret",
+		"vyos.vyos.vyos_user: {name: alice, configured_password: '{{ pw }}', update_password: on_create}": "update_password: on_create",
 	} {
 		res := convertString(t, netPlay+"    - "+task+"\n")
 		if res.Converted != 0 || !strings.Contains(reasons(res), reason) {
 			t.Errorf("%s: converted %d, review %q, want %q", task, res.Converted, reasons(res), reason)
 		}
+	}
+	// eos_user's argspec hides sshkey (no_log), so its literal stays out
+	// (#2220 rescan 43).
+	res = convertString(t, netPlay+"    - arista.eos.eos_user: {name: ops, sshkey: 'ssh-ed25519 AAAA ops'}\n")
+	if res.Converted != 0 || strings.Contains(string(res.HCL), "AAAA") && !strings.Contains(string(res.HCL), "secret left out") {
+		t.Errorf("sshkey written: review %+v\n%s", res.Review, res.HCL)
 	}
 }
 

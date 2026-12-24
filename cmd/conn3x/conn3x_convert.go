@@ -29,6 +29,7 @@ import (
 // convertCommand groups the converters from other tools.
 func convertCommand() command.Command {
 	var playbook, out, inventory, role string
+	var inventories []string
 	var hostModules bool
 	ans := command.Command{
 		Name:  "ansible",
@@ -43,6 +44,8 @@ With -role, converts one role's directory instead, such as one ansible-galaxy in
 
 With -host-modules, a task whose module has no Conn3x step becomes a script step that runs that module from the ansible-core or collection installed on the host, through ` + ansible.HostModuleFile + `, a program written beside the output. Each host then needs ansible-core, the collection and the module's own Python libraries, and the plan sees only what the module's check mode does. A module without check mode fails the plan.
 
+A value never reaches the output if free text reads it. That covers a command line, a URL, a header, a line, a template, an environment, become flags, a connection variable such as ansible_ssh_common_args, a condition that calls a lookup or joins text, a lookup anywhere, and any argument of a module Conn3x has no list for. An argument on the list counts as structured only when its text has one value's shape (no colon, at sign or space, and no two expressions side by side), its expressions are plain references to variables with the plain filters, and every variable it reads, through every one those read and the items of its loop, is set in the playbook or role to values of that shape, a list or a map only where the argument takes one, and given no value as the play runs: not by a register, a loop variable, include_vars's name or an include's apply, and not as a fact or a magic variable such as hostvars or inventory_hostname. Anything else makes it free text. With an add_host or a group_by in the tree, a host or group name it sets is free text, and so is any read of inventory_hostname, groups or group_names. Such a value becomes a variable with no default, for you to set, and so does every value it's built from. Values read only where a module takes a name, a state, a number or a path still convert, as do package names, file modes and service states. A loop whose items free text reads stays for review, items left out. A secret signal anywhere in the tree, such as no_log, Ansible Vault, a password argument or an inventory, withholds every value, and so does a file over 4 MiB, or 64 MiB of YAML in all, which the converter doesn't read through.
+
 A template, copy src, script or signing key larger than 10 MiB isn't read, and its task is left for review. The tasks of a run, with the roles it runs, may number at most 250,000 with their loop items, or hold 64 MiB once their variables are filled in, counting each variable's value filled into a task or template, each source read, and a template's source again for each task that renders it; past that, no task of the run converts. Each of a loop's items is checked on a copy of its task that isn't kept, and those copies may fill in at most 1 GiB of variables for one task, past which the task is left for review, and 8 GiB across the run, past which no task of the run converts.
 
 Exits 0 when every task converted, 3 when some need review, and 1 on errors.`,
@@ -53,10 +56,19 @@ Exits 0 when every task converted, 3 when some need review, and 1 on errors.`,
 	ans.UsageOverride.Usage = "conn3x [global options] convert ansible [options] <PLAYBOOK>\n       conn3x [global options] convert ansible -role <ROLE> -out <DIR>"
 	ans.CommandLine.StringVar(&out, "out", "", "Write the circuits to this file instead of standard output, and the circuits of the roles the playbook runs beside it. With -role, the new directory to write the circuit to.")
 	ans.CommandLine.StringVar(&role, "role", "", "Convert the Ansible role in this directory, or this Galaxy role, such as geerlingguy.nginx or geerlingguy.nginx,3.3.1, into a circuit directory.")
-	ans.CommandLine.StringVar(&inventory, "i", "", "Inventory file (INI, YAML or JSON) or executable inventory script, or a directory of them, to fill in each play's hosts and login from.")
-	ans.CommandLine.StringVar(&inventory, "inventory", "", "Same as -i.")
+	ans.CommandLine.StringArrayVar(&inventories, "i", nil, "Inventory file (INI, YAML or JSON) or executable inventory script, or a directory of them, to fill in each play's hosts and login from. Give it once: for more than one, put them in one directory.")
+	ans.CommandLine.StringArrayVar(&inventories, "inventory", nil, "Same as -i.")
 	ans.CommandLine.BoolVar(&hostModules, "host-modules", false, "Run each module Conn3x has no step for from the Ansible installed on the host, through a script step, instead of leaving the task for review. Needs -out.")
 	ans.Run = func(command.Meta) int {
+		// Ansible merges every -i; reading only one would miss what the
+		// others set, a secret's ties among it (#2220).
+		if len(inventories) > 1 {
+			fmt.Fprintln(os.Stderr, "Error: -i given more than once; Ansible merges them, and the converter reads one: put the inventories in one directory and give that")
+			return 1
+		}
+		if len(inventories) == 1 {
+			inventory = inventories[0]
+		}
 		if role != "" {
 			return runConvertRole(role, out, playbook, inventory, hostModules, os.Stderr)
 		}

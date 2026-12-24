@@ -222,7 +222,7 @@ func TestHandlerNameFromAVarAndKeywords(t *testing.T) {
 	res := convertString(t, `- hosts: all
   vars: {svc: nginx}
   tasks:
-    - copy: {dest: /etc/a, content: x}
+    - lineinfile: {path: /etc/a, line: x, create: true}
       notify: [Restart, Maybe]
   handlers:
     - name: Restart
@@ -281,7 +281,7 @@ func TestRoleFamilyWhen(t *testing.T) {
 	for _, want := range []string{
 		`when = local.os_family[each.key] == "debian"`,
 		`when = local.os_family[each.key] == "redhat"`,
-		`path    = "/etc/famwhen-all"`,
+		`path   = "/etc/famwhen-all"`,
 		`path = "/srv/famwhen-redhat"`,
 	} {
 		if !strings.Contains(hcl, want) {
@@ -293,7 +293,7 @@ func TestRoleFamilyWhen(t *testing.T) {
 // An in list with a family Conn3x doesn't run on means just the others.
 func TestRoleFamilyWhenUnknownFamilyInList(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
-		"tasks/main.yml":  "- name: Vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n- name: T\n  copy: {dest: /etc/t, content: x}\n  when: ansible_os_family in ['Debian', 'Archlinux']\n",
+		"tasks/main.yml":  "- name: Vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n- name: T\n  lineinfile: {path: /etc/t, line: x, create: true}\n  when: ansible_os_family in ['Debian', 'Archlinux']\n",
 		"vars/Debian.yml": "a: x\n", "vars/RedHat.yml": "a: y\n",
 	}))
 	if err != nil {
@@ -330,7 +330,7 @@ func TestRoleFamilyInclude(t *testing.T) {
 	// A family's file that's missing goes to review, naming it.
 	res, err = ConvertRole(writeRole(t, map[string]string{
 		"tasks/main.yml":         "- name: Setup\n  include_tasks: \"setup-{{ ansible_os_family }}.yml\"\n",
-		"tasks/setup-Debian.yml": "- name: D\n  copy: {dest: /etc/d, content: x}\n",
+		"tasks/setup-Debian.yml": "- name: D\n  lineinfile: {path: /etc/d, line: x, create: true}\n",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestRoleFamilyWhenRefusals(t *testing.T) {
 		"would never run":                        "  when: [ansible_os_family == 'Debian', ansible_os_family == 'RedHat']\n",
 		"uses when":                              "  when: ansible_os_family == 'Debian' and x\n",
 	} {
-		files := map[string]string{"tasks/main.yml": include + "- name: T\n  copy: {dest: /etc/t, content: x}\n" + task}
+		files := map[string]string{"tasks/main.yml": include + "- name: T\n  lineinfile: {path: /etc/t, line: x, create: true}\n" + task}
 		for k, v := range vars {
 			files[k] = v
 		}
@@ -363,6 +363,10 @@ func TestRoleFamilyWhenRefusals(t *testing.T) {
 }
 
 func TestRoleFamilyVarsRefusals(t *testing.T) {
+	// It tests a translation; under the rule only a name bound itself to
+	// a literal list of plain values goes into a list argument, so these
+	// family and built lists would be withheld (#2220 rescan 60).
+	noFreeTextRule(t)
 	include := "- name: Vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n"
 	for want, files := range map[string]map[string]string{
 		// A family whose file doesn't set the variable.
@@ -373,7 +377,7 @@ func TestRoleFamilyVarsRefusals(t *testing.T) {
 		},
 		// A value one family's checks refuse.
 		"(with the values for RedHat hosts)": {
-			"tasks/main.yml":  include + "- name: C\n  copy: {dest: /etc/a.conf, content: x, mode: '{{ m }}'}\n",
+			"tasks/main.yml":  include + "- name: C\n  lineinfile: {path: /etc/a.conf, line: x, mode: '{{ m }}', create: true}\n",
 			"vars/Debian.yml": "m: \"0644\"\n",
 			"vars/RedHat.yml": "m: u+rw\n",
 		},
@@ -385,7 +389,8 @@ func TestRoleFamilyVarsRefusals(t *testing.T) {
 		},
 		// A caller's value where Conn3x would have to check it first.
 		`dest refers to "conf", which the caller can set`: {
-			"tasks/main.yml":  include + "- name: D\n  set_fact: {conf: '{{ __conf }}'}\n  when: conf is not defined\n- name: C\n  copy: {dest: '{{ conf }}', content: x}\n",
+			"files/f":         "x\n",
+			"tasks/main.yml":  include + "- name: D\n  set_fact: {conf: '{{ __conf }}'}\n  when: conf is not defined\n- name: C\n  copy: {dest: '{{ conf }}', src: f}\n",
 			"vars/Debian.yml": "__conf: /etc/a.conf\n",
 			"vars/RedHat.yml": "__conf: /etc/b.conf\n",
 		},
@@ -430,7 +435,7 @@ func writeRole(t *testing.T, files map[string]string) string {
 // writes True, HCL true.
 func TestRoleBoolDefaultSwitch(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
-		"defaults/main.yml": "web_enabled: yes\nweb_extra: false\n",
+		"defaults/main.yml": "web_enabled: yes\nweb_extra: false\nweb_print: yes\n",
 		"tasks/main.yml": `- name: Install web
   package: { name: nginx }
   when: web_enabled | bool
@@ -441,7 +446,7 @@ func TestRoleBoolDefaultSwitch(t *testing.T) {
   file: { path: /etc/keep, state: directory }
   when: web_extra
 - name: Print it
-  copy: { dest: /etc/flag, content: "{{ web_enabled }}" }
+  lineinfile: { path: /etc/flag, line: "{{ web_print }}", create: true }
 `,
 	}))
 	if err != nil {
@@ -844,7 +849,8 @@ func TestWithItemsLiteralList(t *testing.T) {
 	if !strings.Contains(hcl, `for_each = ["git", "jq"]`) || res.Converted != 2 || len(res.Review) != 1 {
 		t.Errorf("converted %d, review %+v\n%s", res.Converted, res.Review, hcl)
 	}
-	if len(res.Review) == 1 && !strings.Contains(res.Review[0].Reason, "both loop and with_items") {
+	// Both loops make the item unsure, which the free-text rule reviews first.
+	if len(res.Review) == 1 && !strings.Contains(res.Review[0].Reason, "both loop and with_items") && !strings.Contains(res.Review[0].Reason, "free text") {
 		t.Errorf("review %+v", res.Review)
 	}
 }
@@ -924,15 +930,16 @@ func TestListDefaultItemIsHeldLikeADefault(t *testing.T) {
 func TestRoleDefaultsInPaths(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "conf_dir: /etc/app\nmods: [rewrite, ssl]\nrel: etc/app\nslashed: /etc/app/\n",
+		"files/f":           "x\n",
 		"tasks/main.yml": `- name: Conf
-  copy: {dest: "{{ conf_dir }}/app.conf", content: x}
+  copy: {dest: "{{ conf_dir }}/app.conf", src: f}
 - name: Mods
   file: {path: "/etc/app/mods/{{ item }}.load", state: absent}
   with_items: "{{ mods }}"
 - name: Relative
-  copy: {dest: "{{ rel }}/x", content: x}
+  copy: {dest: "{{ rel }}/x", src: f}
 - name: Trailing
-  copy: {dest: "/srv/{{ slashed }}", content: x}
+  copy: {dest: "/srv/{{ slashed }}", src: f}
 - name: Not absolute
   file: {path: "srv/{{ conf_dir }}", state: directory}
 `,
@@ -1107,10 +1114,10 @@ func TestRolePackagesWhen(t *testing.T) {
   package: {name: nginx}
   when: "'nginx' not in ansible_facts.packages"
 - name: Config
-  copy: {dest: /etc/x, content: y}
+  lineinfile: {path: /etc/x, line: y, create: true}
   when: ansible_facts.packages['bash'] is defined
 - name: Both
-  copy: {dest: /etc/z, content: y}
+  lineinfile: {path: /etc/z, line: y, create: true}
   when:
     - ansible_os_family == 'Debian'
     - "'curl' in ansible_facts['packages']"
@@ -1141,7 +1148,7 @@ func TestRolePackagesWhen(t *testing.T) {
 	// A template that reads a package's version is still for review, and
 	// the note says so; nothing else reads the data source.
 	res, err = ConvertRole(writeRole(t, map[string]string{
-		"tasks/main.yml": "- package_facts:\n- copy: {dest: /etc/v, content: \"{{ ansible_facts.packages['bash'][0].version }}\"}\n",
+		"tasks/main.yml": "- package_facts:\n- lineinfile: {path: /etc/v, line: \"{{ ansible_facts.packages['bash'][0].version }}\", create: true}\n",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -1158,24 +1165,24 @@ func TestRolePackagesWhen(t *testing.T) {
 func TestRoleDistributionWhen(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"tasks/main.yml": `- name: Ubuntu only
-  copy: {dest: /etc/u, content: x}
+  lineinfile: {path: /etc/u, line: x, create: true}
   when: ansible_facts.distribution == 'Ubuntu'
 - name: Not Amazon, 9 or later
-  copy: {dest: /etc/v, content: x}
+  lineinfile: {path: /etc/v, line: x, create: true}
   when:
     - ansible_distribution != "Amazon"
     - ansible_facts['distribution_major_version'] | int >= 9
 - name: Unknown name
-  copy: {dest: /etc/w, content: x}
+  lineinfile: {path: /etc/w, line: x, create: true}
   when: ansible_facts.distribution == 'Gentoo'
 - name: Trusty
-  copy: {dest: /etc/x, content: x}
+  lineinfile: {path: /etc/x, line: x, create: true}
   when: ansible_facts.distribution_release == 'trusty'
 - name: Not xenial
-  copy: {dest: /etc/y, content: x}
+  lineinfile: {path: /etc/y, line: x, create: true}
   when: ansible_distribution_release != "xenial"
 - name: Release in or
-  copy: {dest: /etc/z, content: x}
+  lineinfile: {path: /etc/z, line: x, create: true}
   when: (ansible_facts.os_family == 'Debian' and ansible_facts['distribution_release'] == "xenial") or ansible_facts.distribution == 'Ubuntu'
 `,
 	}))
@@ -1206,18 +1213,18 @@ func TestRoleServiceManagerWhen(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "app_enabled: true\n",
 		"tasks/main.yml": `- name: Init script
-  copy: {dest: /etc/init.d/app, content: x}
+  lineinfile: {path: /etc/init.d/app, line: x, create: true}
   when: "ansible_facts.service_mgr != 'systemd'"
 - name: Unit file
-  copy: {dest: /etc/systemd/system/app.service, content: x}
+  lineinfile: {path: /etc/systemd/system/app.service, line: x, create: true}
   when: ansible_service_mgr == "systemd"
 - name: With a default
-  copy: {dest: /etc/app, content: x}
+  lineinfile: {path: /etc/app, line: x, create: true}
   when:
     - app_enabled
     - ansible_facts['service_mgr'] == 'systemd'
 - name: Not systemd or disabled
-  copy: {dest: /etc/app2, content: x}
+  lineinfile: {path: /etc/app2, line: x, create: true}
   when: not app_enabled or ansible_facts.service_mgr != 'systemd'
 `,
 	}))
@@ -1248,19 +1255,19 @@ func TestRoleWhenCombinations(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "flag: false\nmode: a\nusers: []\nname_x: ''\n",
 		"tasks/main.yml": `- name: Or
-  copy: {dest: /etc/a, content: x}
+  lineinfile: {path: /etc/a, line: x, create: true}
   when: flag or mode == 'b'
 - name: Not and parens
-  copy: {dest: /etc/b, content: x}
+  lineinfile: {path: /etc/b, line: x, create: true}
   when: not (flag | bool) and (ansible_facts.os_family == 'Debian' or mode != 'a')
 - name: Length
-  copy: {dest: /etc/c, content: x}
+  lineinfile: {path: /etc/c, line: x, create: true}
   when: users | length > 0
 - name: Text length
-  copy: {dest: /etc/d, content: x}
+  lineinfile: {path: /etc/d, line: x, create: true}
   when: name_x | length == 0
 - name: Unknown part
-  copy: {dest: /etc/e, content: x}
+  lineinfile: {path: /etc/e, line: x, create: true}
   when: flag or nope | int > 3
 `,
 	}))
@@ -1290,7 +1297,7 @@ func TestRoleWhenCombinations(t *testing.T) {
 func TestRoleHandlerStateFromDefault(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "app_restart_state: restarted\napp_odd_state: started\n",
-		"tasks/main.yml":    "- copy: {dest: /etc/app.conf, content: x}\n  notify: restart app\n- copy: {dest: /etc/odd.conf, content: x}\n  notify: odd\n",
+		"tasks/main.yml":    "- lineinfile: {path: /etc/app.conf, line: x, create: true}\n  notify: restart app\n- lineinfile: {path: /etc/odd.conf, line: x, create: true}\n  notify: odd\n",
 		"handlers/main.yml": "- name: restart app\n  service: {name: app, state: \"{{ app_restart_state }}\"}\n- name: odd\n  service: {name: odd, state: \"{{ app_odd_state }}\"}\n",
 	}))
 	if err != nil {
@@ -1316,7 +1323,7 @@ func TestRoleHandlerStateFromDefault(t *testing.T) {
 func TestRoleHandlerWhen(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "php_enable_webserver: true\nphp_fpm: false\nphp_mode: a\n",
-		"tasks/main.yml":    "- copy: {dest: /etc/php.ini, content: x}\n  notify: [restart webserver, restart fpm, restart odd]\n",
+		"tasks/main.yml":    "- lineinfile: {path: /etc/php.ini, line: x, create: true}\n  notify: [restart webserver, restart fpm, restart odd]\n",
 		"handlers/main.yml": `- name: restart webserver
   service: {name: apache2, state: restarted}
   when: php_enable_webserver
@@ -1348,7 +1355,7 @@ func TestRoleHandlerWhen(t *testing.T) {
 func TestRoleTaskWhenListKeepsOrTogether(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
 		"defaults/main.yml": "flag: false\nmode: a\n",
-		"tasks/main.yml":    "- copy: {dest: /etc/x, content: x}\n  when: [\"mode == 'a' or mode == 'b'\", flag | bool]\n",
+		"tasks/main.yml":    "- lineinfile: {path: /etc/x, line: x, create: true}\n  when: [\"mode == 'a' or mode == 'b'\", flag | bool]\n",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -1362,7 +1369,7 @@ func TestRoleTaskWhenListKeepsOrTogether(t *testing.T) {
 // host's family, as a task's value is. One a family doesn't set stays.
 func TestRoleHandlerNamePerFamily(t *testing.T) {
 	res, err := ConvertRole(writeRole(t, map[string]string{
-		"tasks/main.yml":    "- name: Vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n- name: Conf\n  copy: {dest: /etc/web.conf, content: x}\n  notify: [restart web, restart other]\n",
+		"tasks/main.yml":    "- name: Vars\n  include_vars: \"{{ ansible_os_family }}.yml\"\n- name: Conf\n  lineinfile: {path: /etc/web.conf, line: x, create: true}\n  notify: [restart web, restart other]\n",
 		"handlers/main.yml": "- name: restart web\n  service: {name: \"{{ web_service }}\", state: restarted}\n- name: restart other\n  service: {name: \"{{ other_service }}\", state: restarted}\n",
 		"vars/Debian.yml":   "web_service: apache2\nother_service: x\n",
 		"vars/RedHat.yml":   "web_service: httpd\n",
@@ -1401,9 +1408,11 @@ func TestRolePlainFacts(t *testing.T) {
     maybe: "{{ app_dir }}/x"
   when: flag | bool
 - name: Script
-  copy: {dest: "{{ app_script }}", content: "{{ app_conf }}"}
+  file: {path: "{{ app_script }}", state: directory}
+- name: Conf
+  file: {path: "{{ app_conf }}", state: directory}
 - name: Twice used
-  copy: {dest: /etc/t, content: "{{ twice }}"}
+  file: {path: "/etc/{{ twice }}", state: directory}
 `,
 	}))
 	if err != nil {
@@ -1412,10 +1421,10 @@ func TestRolePlainFacts(t *testing.T) {
 	hcl, vars := string(res.Files["main.circuit.hcl"]), string(res.Files["variables.tf"])
 	for _, want := range []string{
 		`names app_script and app_conf: the steps below write its text where they use it`,
-		`path    = "${var.app_dir}/run.sh"`,
+		`path = "${var.app_dir}/run.sh"`,
 		`condition     = startswith(var.app_dir, "/")`,
 		// Set twice, the second wins for the step after both.
-		`content = local.twice`,
+		`path = "/etc/${local.twice}"`,
 		`twice = "b"`,
 	} {
 		if !strings.Contains(hcl+vars, want) {

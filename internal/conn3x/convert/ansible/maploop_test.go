@@ -19,7 +19,7 @@ func TestLiteralMapLoop(t *testing.T) {
       user: {name: "{{ item.name }}", shell: "{{ item.shell | default('/bin/sh') }}"}
       loop:
         - {name: alice, shell: /bin/bash}
-        - {name: bob}
+        - {name: bob, shell: /bin/sh}
     - name: Twice
       user: {name: "{{ item.name }}"}
       loop: [{name: a}, {name: a}]
@@ -44,8 +44,8 @@ func TestLiteralMapLoop(t *testing.T) {
 	}
 	want := map[string]string{
 		"Twice":   `with name "a" twice`,
-		"Missing": "item 2 doesn't have shell",
-		"Whole":   "each whole item of the loop",
+		"Missing": "loops over items it reads", // an item lacking the field is read whole (#2220 rescan 58)
+		"Whole":   "loops over items it reads", // a map read whole where one string goes is free text (#2220 rescan 57)
 		"Mode":    "is not an octal mode",
 	}
 	if res.Converted != 1 || len(res.Review) != len(want) {
@@ -74,8 +74,7 @@ func TestLiteralMapLoopInRole(t *testing.T) {
 }
 
 // An item's value can hold a role default, as security's sshd settings
-// do. for_each is written in HCL then, with the default as a variable,
-// and keyed by a field that's written out in every item.
+// do; read in a line, free text, its items aren't written.
 func TestLiteralMapLoopTemplated(t *testing.T) {
 	dir := writeRole(t, map[string]string{
 		"defaults/main.yml": "security_ssh_port: \"22\"\n",
@@ -99,20 +98,13 @@ func TestLiteralMapLoopTemplated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A line and a regexp are free text, so the items they read are
+	// withheld and the task stays for review; the user's name is
+	// structured, so that task gets its own reason (#2220, the structural
+	// rule).
 	main := strings.Join(strings.Fields(string(res.Files["main.circuit.hcl"])), " ")
-	if res.Converted != 1 || len(res.Review) != 1 || !strings.Contains(res.Review[0].Reason, "no field every item has is written out") {
+	if why := reasons(res); res.Converted != 0 || len(res.Review) != 2 || !strings.Contains(why, "loops over items it reads") || !strings.Contains(why, "no field every item has is written out") || strings.Contains(main, "UseDNS no") {
 		t.Fatalf("converted %d, review %+v\n%s", res.Converted, res.Review, main)
-	}
-	for _, want := range []string{
-		`"^Port" = { line = "Port ${var.security_ssh_port}", regexp = "^Port" }`,
-		`"^UseDNS" = { line = "UseDNS no", regexp = "^UseDNS" }`,
-	} {
-		if !strings.Contains(main, want) {
-			t.Errorf("no %s in:\n%s", want, main)
-		}
-	}
-	if !strings.Contains(string(res.Files["variables.tf"]), `variable "security_ssh_port"`) {
-		t.Errorf("no variable for the default:\n%s", res.Files["variables.tf"])
 	}
 }
 
@@ -127,12 +119,15 @@ func TestRoleLoopItemDefaults(t *testing.T) {
 	}{
 		{name: "omit, item has it", read: "default(omit)", defaults: "[{name: a, shell: /bin/zsh}]",
 			typ: "shell = optional(string)", item: `shell = "/bin/zsh"`},
+		// An item that lacks the field leaves the default to the root read
+		// whole, a list where one string goes, so it's withheld (#2220
+		// rescan 58).
 		{name: "omit, item lacks it", read: "default(omit)", defaults: "[{name: a}]",
-			typ: "shell = optional(string)", item: `{ name = "a" }`},
+			typ: "shell = optional(string)"},
 		{name: "true, item has it", read: "default(true)", defaults: "[{name: a, shell: /bin/zsh}]",
 			typ: `shell = optional(string, "True")`, item: `shell = "/bin/zsh"`},
 		{name: "true, item lacks it", read: "default(True)", defaults: "[{name: a}]",
-			typ: `shell = optional(string, "True")`, item: `{ name = "a" }`},
+			typ: `shell = optional(string, "True")`},
 		{name: "false", read: "default(false)", defaults: "[{name: a}]",
 			typ: `shell = optional(string, "False")`},
 		{name: "False", read: "default(False)", defaults: "[{name: a}]",
@@ -184,7 +179,9 @@ func TestLiteralMapLoopOmit(t *testing.T) {
 		name, loop, review string
 	}{
 		{name: "has it", loop: "[{name: a, shell: /bin/zsh}]"},
-		{name: "lacks it", loop: "[{name: a}]", review: "item 1 doesn't have shell, which default(omit) leaves out"},
+		// An item lacking the field is read whole, a map where one string
+		// goes: free text (#2220 rescan 58).
+		{name: "lacks it", loop: "[{name: a}]", review: "loops over items it reads"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := convertString(t, "- hosts: all\n  become: true\n  tasks:\n    - user: {name: \"{{ item.name }}\", shell: \"{{ item.shell | default(omit) }}\"}\n      loop: "+tc.loop+"\n")

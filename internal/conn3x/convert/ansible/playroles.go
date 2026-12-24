@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -62,6 +63,8 @@ type convertedRole struct {
 	// each call passes from a root variable.
 	withheld  []string
 	sensitive map[string]bool // its variables a no_log task marks sensitive
+	reads     map[string]bool // Result.secretReads
+	calls     []string        // Result.roleCalls
 	deps      []*roleCall     // its meta/ dependencies, which run before it
 	// again is meta/'s allow_duplicates: the role runs each time it's
 	// listed, not once a play.
@@ -98,7 +101,7 @@ func (call *roleCall) setEntry(opt string, n *yaml.Node) string {
 	switch {
 	case v == "" || n.Kind != yaml.ScalarNode:
 		return "sets " + opt + " to something other than a file name"
-	case strings.Contains(v, "{{") || strings.Contains(v, "{%"):
+	case jinjaIn(v):
 		return "sets " + opt + " with a Jinja expression, which the converter can't translate"
 	case filepath.IsAbs(v) || !filepath.IsLocal(v):
 		return "sets " + opt + " to " + v + ", which isn't a file inside the role's " + entryOptions[opt] + "/"
@@ -156,7 +159,7 @@ func (call *roleCall) setApply(n *yaml.Node, taskBecome *bool) string {
 	var reasons []string
 	for _, k := range sortedKeys(m) {
 		if k != "become" {
-			reasons = append(reasons, "sets "+k+" in include_role apply, which the converter can't translate yet")
+			reasons = append(reasons, "sets "+keyText(k)+" in include_role apply, which the converter can't translate yet")
 		}
 	}
 	become, ok := m["become"]
@@ -177,6 +180,17 @@ func (call *roleCall) setApply(n *yaml.Node, taskBecome *bool) string {
 	}
 	return strings.Join(reasons, "; ")
 }
+
+// keyText is key k for a review reason: a key that isn't a plain name,
+// as Jinja is, could evaluate to a secret, so it's not quoted (#2220).
+func keyText(k string) string {
+	if plainKey.MatchString(k) {
+		return k
+	}
+	return "a key that isn't a plain name"
+}
+
+var plainKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 
 // segments splits a play's tasks around the roles it runs, in the order
 // Ansible runs them: pre_tasks, roles, tasks, post_tasks. A call that can't
@@ -318,7 +332,7 @@ func (c *converter) includeRole(n *yaml.Node, mod string, args map[string]*yaml.
 		case k == "apply" && mod == "include_role":
 			why = firstNonEmpty(why, call.setApply(args[k], taskBecome))
 		default:
-			why = firstNonEmpty(why, "sets "+k+" on "+mod+", which the converter can't translate yet")
+			why = firstNonEmpty(why, "sets "+keyText(k)+" on "+mod+", which the converter can't translate yet")
 		}
 	}
 	for _, k := range sortedKeys(m) {
@@ -346,7 +360,7 @@ func (c *converter) includeRole(n *yaml.Node, mod string, args map[string]*yaml.
 		case k == "when":
 			why = firstNonEmpty(why, call.setWhen(m[k], mod))
 		default:
-			why = firstNonEmpty(why, "sets "+k+" on "+mod+", which the converter can't translate yet")
+			why = firstNonEmpty(why, "sets "+keyText(k)+" on "+mod+", which the converter can't translate yet")
 		}
 	}
 	if call.items != nil && call.loopVar == "" {
@@ -400,31 +414,11 @@ func (c *converter) checkCall(call *roleCall, why string) *roleCall {
 // convertRole converts the named role once for each set of entry files and
 // loop variable, into Result.Files, and returns it, or why it can't.
 func (c *converter) convertRole(name string, entry map[string]string, loopVar string) (*convertedRole, string) {
-	switch {
-	case name == "":
-		return nil, "runs a role without naming it"
-	case strings.Contains(name, "{{") || strings.Contains(name, "{%"):
-		return nil, "names its role with a Jinja expression, which the converter can't translate"
-	}
-	rel := filepath.Join("roles", name)
-	if strings.Contains(name, "/") {
-		rel = filepath.Clean(name)
-	}
-	isRole := func(rel string) bool {
-		st, err := os.Stat(filepath.Join(c.path(rel), "tasks"))
-		return err == nil && st.IsDir()
-	}
-	// After roles/, Ansible looks beside the playbook itself.
-	if !strings.Contains(name, "/") && !isRole(rel) && isRole(name) {
-		rel = name
+	rel, why := c.findRole(name)
+	if why != "" {
+		return nil, why
 	}
 	outside := fmt.Sprintf("runs the role %s, which is outside the playbook's directory, or is a link out of it or an absolute link, and the converter follows no link out of the directory, nor any absolute one; copy the role in if it belongs there", name)
-	if !filepath.IsLocal(rel) {
-		return nil, outside
-	}
-	if !isRole(rel) {
-		return nil, fmt.Sprintf("runs the role %s, which isn't at %s beside the playbook; install it there, as with ansible-galaxy role install -p roles, and convert again", name, rel)
-	}
 	// Held open from here, so a link swapped in after this can't move it.
 	root, err := c.subRoot(c.path(rel))
 	if convert.LinkOut(err) {
@@ -473,10 +467,11 @@ func (c *converter) convertRole(name string, entry map[string]string, loopVar st
 		dep.file = filepath.ToSlash(filepath.Join(rel, metaFile))
 		deps = append(deps, dep)
 	}
-	res, err := convertRoleDir(c.path(rel), root, true, entry, loopVar, c.hostModules, c.spent)
+	res, err := convertRoleDir(c.path(rel), root, true, entry, loopVar, c.hostModules, c.spent, c.unionOrEmpty())
 	if err != nil {
 		return nil, fmt.Sprintf("runs the role %s, which can't be converted: %s", name, err)
 	}
+	c.res.gateTripped = c.res.gateTripped || res.gateTripped
 	base := filepath.Base(rel)
 	dir := convert.Unique("circuit-"+strings.ReplaceAll(convert.Slug(base[strings.LastIndex(base, ".")+1:])+suffix, "_", "-"), c.roleDirs)
 	if c.res.Files == nil {
@@ -496,13 +491,159 @@ func (c *converter) convertRole(name string, entry map[string]string, loopVar st
 	}
 	c.res.Converted += res.Converted
 	r := &convertedRole{dir: dir, vars: map[string]bool{}, deps: deps, again: truthy(scalar(mapping(meta)["allow_duplicates"])),
-		from: from, converted: res.Converted, handlers: res.handlers, notified: res.notified, withheld: res.withheld, sensitive: res.sensitive,
+		from: from, converted: res.Converted, handlers: res.handlers, notified: res.notified, withheld: res.withheld, sensitive: res.sensitive, reads: res.secretReads, calls: res.roleCalls,
 		events: roleEvents(res.Files["main.circuit.hcl"])}
 	for _, v := range res.Variables {
 		r.vars[v] = true
 	}
 	c.roles[key] = r
 	return r, ""
+}
+
+// prescan is what a role reads as a secret before any play's union is
+// applied, the roles it runs, by meta/ or include_role, its meta/
+// dependencies' entries, and whether it uses include_vars.
+type prescan struct {
+	reads     map[string]bool
+	hides     bool // it has a no_log task, or reads every name
+	ties      map[string][]string
+	calls     []string
+	deps      []*yaml.Node
+	readsVars bool
+	factMods  bool
+}
+
+// prescanRole reads the role named for prescan, once a conversion, or
+// returns nil for one it can't find or read.
+func (c *converter) prescanRole(name string) *prescan {
+	rel, why := c.findRole(name)
+	if why != "" {
+		return nil
+	}
+	if p, ok := c.prescans[rel]; ok {
+		return p
+	}
+	if c.prescans == nil {
+		c.prescans = map[string]*prescan{}
+	}
+	c.prescans[rel] = nil // a cycle reads as one it can't read
+	root, err := c.subRoot(c.path(rel))
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	res, err := convertRoleDir(c.path(rel), root, true, nil, "", c.hostModules, c.spent, map[string]bool{})
+	if err != nil {
+		return nil
+	}
+	meta, _ := (&converter{dir: c.path(rel), root: root, rootDir: c.path(rel)}).main(hclwrite.NewEmptyFile().Body(), "meta")
+	// A dependency is looked for beside the role too, before beside the
+	// playbook, and collections change what any name finds: neither is a
+	// place the converter looks, so the role reads as one it can't read.
+	if d := filepath.Dir(rel); mapping(meta)["collections"] != nil || len(seq(mapping(meta)["dependencies"])) > 0 && d != "roles" && d != "." && !slices.Contains(c.rolesPath(), d) {
+		return nil
+	}
+	p := &prescan{reads: res.secretReads, hides: res.hides, ties: res.ties, calls: res.roleCalls, deps: seq(mapping(meta)["dependencies"]), readsVars: res.readsVars, factMods: res.factMods}
+	c.prescans[rel] = p
+	return p
+}
+
+// unionOrEmpty is the play's union, empty but not nil outside a play scan,
+// so a role a play runs never reads as one under -role.
+func (c *converter) unionOrEmpty() map[string]bool {
+	if c.union == nil {
+		return map[string]bool{}
+	}
+	return c.union
+}
+
+// rolesPath is ansible.cfg's roles_path, beside the playbook: each entry
+// inside the playbook's directory, as the converter reads no other.
+func (c *converter) rolesPath() []string {
+	b, err := c.readFile(c.path("ansible.cfg"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	section := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section = strings.Trim(line, "[] ")
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || section != "defaults" || strings.TrimSpace(k) != "roles_path" {
+			continue
+		}
+		for _, d := range strings.Split(strings.TrimSpace(v), ":") {
+			if d = filepath.Clean(strings.TrimSpace(d)); d != "" && filepath.IsLocal(d) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// fqcnRole is a role named namespace.collection.role.
+var fqcnRole = regexp.MustCompile(`^[^./]+\.[^./]+\.[^/]+$`)
+
+// findRole is where the role named is, relative to the playbook, as
+// Ansible looks: roles/, then roles_path, then beside the playbook; or
+// why it isn't one the converter can read.
+func (c *converter) findRole(name string) (string, string) {
+	switch {
+	case name == "":
+		return "", "runs a role without naming it"
+	case jinjaIn(name):
+		return "", "names its role with a Jinja expression, which the converter can't translate"
+	case dotDot(name):
+		return "", "names its role through .., which the converter doesn't follow"
+	case fqcnRole.MatchString(name):
+		// Ansible looks in the collection first, which the converter doesn't read.
+		return "", fmt.Sprintf("runs the role %s from a collection, which the converter doesn't read; convert the role's directory with -role", name)
+	}
+	rel := filepath.Join("roles", name)
+	if strings.Contains(name, "/") {
+		rel = filepath.Clean(name)
+	}
+	isDir := func(p string) bool {
+		st, err := os.Stat(p)
+		return err == nil && st.IsDir()
+	}
+	isRole := func(rel string) bool { return isDir(filepath.Join(c.path(rel), "tasks")) }
+	// Ansible looks in roles/, then roles_path, then beside the playbook,
+	// and takes the first directory there, with tasks/ or not: one without
+	// isn't one the converter reads, so the play withholds every var.
+	// shortcut: a roles_path set outside ansible.cfg beside the playbook,
+	// by ANSIBLE_ROLES_PATH, another ansible.cfg or the defaults such as
+	// ~/.ansible/roles, comes before beside the playbook on the machine
+	// Ansible runs on, which the converter can't see; a role found beside
+	// the playbook is trusted as that one, until the converter is told the
+	// roles path.
+	if filepath.IsLocal(filepath.Clean(name)) {
+		for _, d := range append(append([]string{"roles"}, c.rolesPath()...), ".") {
+			if p := filepath.Join(d, name); isDir(c.path(p)) {
+				rel = p
+				break
+			}
+		}
+	}
+	outside := fmt.Sprintf("runs the role %s, which is outside the playbook's directory, or is a link out of it or an absolute link, and the converter follows no link out of the directory, nor any absolute one; copy the role in if it belongs there", name)
+	if !filepath.IsLocal(rel) {
+		return "", outside
+	}
+	if slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), isGit) {
+		// The no_log gate skips the top .git, so it can't vouch for one there.
+		return "", fmt.Sprintf("runs the role %s, from a .git directory, which the converter doesn't read", name)
+	}
+	if underTasks(filepath.Dir(c.path(rel)), 1) {
+		return "", fmt.Sprintf("runs the role %s, from a directory named tasks, where Ansible looks for files another way, which the converter doesn't follow", name)
+	}
+	if !isRole(rel) {
+		return "", fmt.Sprintf("runs the role %s, which isn't at %s beside the playbook; install it there, as with ansible-galaxy role install -p roles, and convert again", name, rel)
+	}
+	return rel, ""
 }
 
 // calls writes the blocks that call a role's circuit and, before it, its
@@ -617,9 +758,9 @@ func (c *converter) secretRoot(r *convertedRole, k, val, module string) string {
 	// Sensitive only where the role's own variable is: a when or a loop
 	// can't read a sensitive value, and the converter keeps those out of
 	// both.
-	desc := fmt.Sprintf("%s for %s: a secret in %sdefaults or %svars, which the converter leaves out, so set it yourself.", k, r.dir, r.from, r.from)
+	desc := fmt.Sprintf("%s for %s: a secret in %sdefaults or %svars, or a value free text such as a command line or a template reads, which the converter leaves out, so set it yourself.", k, r.dir, r.from, r.from)
 	if val != "" {
-		desc = fmt.Sprintf("%s for module %s: a secret the playbook passes, which the converter leaves out, so set it yourself.", k, module)
+		desc = fmt.Sprintf("%s for module %s: a secret the playbook passes, or a value free text reads, which the converter leaves out, so set it yourself.", k, module)
 	}
 	c.secretVars[name] = &secretVar{id: id, sensitive: r.sensitive[k], desc: desc}
 	return name
@@ -676,7 +817,7 @@ func (c *converter) module(call *roleCall, head *hclwrite.Body, playVars map[str
 	}
 	for k, v := range call.vars {
 		if !r.vars[k] {
-			c.issue(b, what, call.node, fmt.Sprintf("passes %s, which %s has no variable for, because the role fixes it in vars/ or its default isn't a plain value; set it in the circuit by hand", k, r.dir))
+			c.issue(b, what, call.node, fmt.Sprintf("passes %s, which %s has no variable for, because the role fixes it in vars/ or its default isn't a plain value; set it in the circuit by hand", keyText(k), r.dir))
 			continue
 		}
 		vals[k] = v
@@ -692,7 +833,9 @@ func (c *converter) module(call *roleCall, head *hclwrite.Body, playVars map[str
 	var secret []string
 	for _, k := range keys {
 		v, number, why := plainValue(vals[k])
-		secretish := slices.Contains(r.withheld, k) || r.sensitive[k] || c.playSecrets[k] || secretNode(k, vals[k])
+		// With any value withheld, every value is: a loop's item too
+		// (#2220 rescan 50).
+		secretish := slices.Contains(r.withheld, k) || r.sensitive[k] || c.playSecrets[k] || secretNode(k, vals[k]) || c.withholdsAny()
 		switch {
 		case why != "":
 			// Not echoed: a literal in it can be the secret.
@@ -708,7 +851,9 @@ func (c *converter) module(call *roleCall, head *hclwrite.Body, playVars map[str
 			b.SetAttributeValue(k, cty.StringVal(v))
 		}
 	}
-	gap := true
+	// One blank line before the secrets, unless only secrets follow the
+	// one above.
+	gap := len(keys) == 0 || len(secret) < len(keys)
 	for _, k := range r.withheld {
 		if _, _, why := plainValue(vals[k]); vals[k] != nil && why == "" {
 			continue // in secret
@@ -1065,6 +1210,72 @@ func leftOut(n *yaml.Node, keep func(string, *yaml.Node) bool) *yaml.Node {
 		c.Content[i] = leftOut(e, keep)
 		if n.Kind == yaml.MappingNode && i%2 == 1 && !keep(n.Content[i-1].Value, e) {
 			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut}
+		}
+	}
+	return &c
+}
+
+// varsLeftOut is n with each value it sets as a variable left out: a vars:
+// mapping's at any depth, an import_playbook's too, and a set_fact's or
+// set_stats's arguments, whose literal values a review echo would print
+// even where the no_log gate withholds every var (#2220 rescan 20). It
+// follows no alias.
+func varsLeftOut(n *yaml.Node) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode && n.Kind != yaml.SequenceNode {
+		return n
+	}
+	c := *n
+	c.Content = slices.Clone(n.Content)
+	// A task that sets variables, by any form: its module's value, action:,
+	// local_action: and args: all go.
+	mod := ""
+	if n.Kind == yaml.MappingNode {
+		mod, _ = taskModule(mapping(n))
+	}
+	setter := mod == "set_fact" || mod == "set_stats" || mod == "add_host"
+	for i, e := range n.Content {
+		k := ""
+		if n.Kind == yaml.MappingNode && i%2 == 1 {
+			k = n.Content[i-1].Value
+		}
+		if m := k[strings.LastIndex(k, ".")+1:]; m == "vars" || m == "set_fact" || m == "set_stats" || m == "add_host" ||
+			setter && (k == "action" || k == "local_action" || k == "args" || !keywords[k]) {
+			c.Content[i] = leftOut(e, func(string, *yaml.Node) bool { return false })
+			if e.Kind != yaml.MappingNode {
+				c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut}
+			}
+			continue
+		}
+		c.Content[i] = varsLeftOut(e)
+	}
+	return &c
+}
+
+// valuesLeftOut is n with every scalar value under it left out, keys
+// kept, and an action:'s or local_action:'s free form cut to its module's
+// name: what a review echo prints where the conversion withholds any
+// value (#2220 rescan 21). It follows no alias.
+func valuesLeftOut(n *yaml.Node) *yaml.Node {
+	if n == nil {
+		return n
+	}
+	switch n.Kind {
+	case yaml.ScalarNode, yaml.AliasNode:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: secretLeftOut}
+	case yaml.MappingNode, yaml.SequenceNode:
+	default:
+		return n
+	}
+	c := *n
+	c.Content = slices.Clone(n.Content)
+	for i, e := range n.Content {
+		switch {
+		case n.Kind == yaml.MappingNode && i%2 == 0:
+		case n.Kind == yaml.MappingNode && (n.Content[i-1].Value == "action" || n.Content[i-1].Value == "local_action") && e.Kind == yaml.ScalarNode:
+			mod, _, _ := strings.Cut(strings.TrimSpace(e.Value), " ")
+			c.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: mod + " " + secretLeftOut}
+		default:
+			c.Content[i] = valuesLeftOut(e)
 		}
 	}
 	return &c

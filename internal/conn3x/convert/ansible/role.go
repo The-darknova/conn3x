@@ -6,6 +6,7 @@ package ansible
 import (
 	"cmp"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -197,6 +198,16 @@ type role struct {
 	taskFiles  []taskFile
 	varNodes   []*yaml.Node
 	varsUnread bool
+	// passed are what the role passes a role it runs, by meta/ or
+	// include_role, which may read it under no_log. hidden are the names
+	// its no_log tasks read, known or not, "*" or "" for any.
+	passed []*yaml.Node
+	hidden map[string]bool
+	sink   *varsSink // see varsSink
+	// tieSrcs are the nodes the tie graph is built from, and calls the
+	// roles its tasks run by include_role or import_role.
+	tieSrcs []*yaml.Node
+	calls   []string
 	// withheld are the variables left without their secret default, in
 	// the order written, which a caller must set.
 	withheld []string
@@ -451,20 +462,56 @@ func ConvertRole(dir string) (Result, error) { return ConvertRoleWith(dir, Optio
 
 // ConvertRoleWith is ConvertRole with options; only HostModules applies.
 func ConvertRoleWith(dir string, opts Options) (Result, error) {
+	defer dropMemos() // the trees they point into are this conversion's
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return Result{}, err
 	}
 	defer root.Close()
-	return convertRoleDir(dir, root, false, nil, "", opts.HostModules, &spend{})
+	// The same two passes as a playbook's, the role the only root: the
+	// first builds the tie graph, the second withholds all it marks.
+	sp := &spend{}
+	first, err := convertRoleDir(dir, root, false, nil, "", opts.HostModules, sp, nil)
+	if err != nil || sp.full {
+		return first, err // past the budget, the role is too
+	}
+	g := &secretGraph{edges: maps.Clone(first.ties), seeds: maps.Clone(first.secretReads)}
+	if g.edges == nil {
+		g.edges = map[string][]string{}
+	}
+	if g.seeds == nil {
+		g.seeds = map[string]bool{}
+	}
+	g.factMods = first.factMods
+	if sp.git || underTasks(filepath.Dir(dir), 1) || roleHasDeps(root) || noLogAnywhere(root, dir) {
+		g.seeds["*"] = true
+	}
+	signal, unread, reads := treeSignals(root)
+	for _, x := range reads {
+		g.seeds[x] = true
+	}
+	union := g.closure()
+	if signal {
+		union["*"] = true
+	}
+	res, err := convertRoleDir(dir, root, false, nil, "", opts.HostModules, &spend{}, union)
+	// The gate on a step's filled-in text tripped where the scan saw no
+	// signal: convert again with every value withheld (#2220 rescan 47).
+	if err == nil && res.gateTripped && !union["*"] {
+		union["*"] = true
+		res, err = convertRoleDir(dir, root, false, nil, "", opts.HostModules, &spend{}, union)
+	}
+	return withUnread(res, unread), err
 }
 
 // convertRoleDir is ConvertRole. depsCalled says the caller calls the role's
 // meta/ dependencies itself, so they aren't left for review. entry names
 // the files to start from instead of main, as include_role's tasks_from does.
 // loopVar is the variable a looped call sets for each item, which the
-// circuit then requires. hostModules is Options.HostModules.
-func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string]string, loopVar string, hostModules bool, spent *spend) (Result, error) {
+// circuit then requires. hostModules is Options.HostModules. union, when
+// a play runs the role, is every name a role the play runs reads as a
+// secret, which this one withholds too; nil under -role.
+func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string]string, loopVar string, hostModules bool, spent *spend, union map[string]bool) (Result, error) {
 	if st, err := os.Stat(filepath.Join(dir, "tasks")); err != nil || !st.IsDir() {
 		return Result{}, fmt.Errorf("%s has no tasks/ directory, so it isn't a role; point -role at the role's own directory", dir)
 	}
@@ -476,7 +523,7 @@ func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string
 	// A Galaxy role installs as namespace.name.
 	name := convert.Slug(base[strings.LastIndex(base, ".")+1:])
 	r := &role{defaults: map[string]*roleDefault{}, files: map[string][]byte{}, commaFree: map[string]bool{}, shadowed: map[string]bool{}, shadowDefault: map[string]string{}, defaultWhy: map[string]string{}, computed: map[string]string{}, computedRefs: map[string][]string{}, lists: map[string][]string{}, listUsed: map[string]bool{}, listLoop: map[string]bool{}, maps: map[string][]map[string]string{}, mapFields: map[string]map[string]*string{}, mapKeys: map[string][]string{}, mapNested: map[string][]map[string]*yaml.Node{}, mapTypes: map[string]map[string]string{}, mapLenUsed: map[string]bool{}, objects: map[string]*objectDefault{}, secretNames: map[string]bool{}, secretVia: map[string]bool{}, factDefaults: map[string]factDefault{}, factUsed: map[string]bool{}, probes: map[string]*probe{}, circuit: name, changedStep: map[string]changedSource{}, pathRules: map[string][]string{}, stateRules: map[string][]string{}, handlerState: map[string]bool{}}
-	c := &converter{dir: dir, root: root, rootDir: dir, role: r, depsCalled: depsCalled, entry: entry, notified: map[string]bool{}, hostModules: hostModules, spent: spent}
+	c := &converter{dir: dir, root: root, rootDir: dir, role: r, depsCalled: depsCalled, entry: entry, notified: map[string]bool{}, hostModules: hostModules, spent: spent, union: union}
 	spentRole := func() (Result, error) {
 		res := spentResult("the Ansible role "+base, cmp.Or(entryFile(dir, "tasks", cmp.Or(entry["tasks"], "main")), "tasks"))
 		res.Files, res.HCL = map[string][]byte{"main.circuit.hcl": res.HCL}, nil
@@ -1036,7 +1083,9 @@ func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string
 			y := r.defaultOf[x]
 			fmt.Fprintf(&b, "| `%s` |", x)
 			for _, f := range axis {
-				if v, ok := r.familyVars[f.id()][y]; ok {
+				if v, ok := r.familyVars[f.id()][y]; ok && (r.secretDefault(x) || r.secretDefault(y) || r.secretVia[y] || secretDefaultText(x, v)) {
+					b.WriteString(" kept secret here |")
+				} else if ok {
 					fmt.Fprintf(&b, " `%s` |", v)
 				} else {
 					b.WriteString(" not set: the caller sets it |")
@@ -1066,6 +1115,38 @@ func convertRoleDir(dir string, root *os.Root, depsCalled bool, entry map[string
 	c.res.Files = files
 	c.res.Variables = slices.Concat(order, used, looped, slices.Sorted(maps.Keys(r.factUsed)))
 	c.res.withheld, c.res.sensitive = r.withheld, map[string]bool{}
+	c.res.secretReads = maps.Clone(r.hidden)
+	// A secret is one the role withholds: a name that reads as one with
+	// a path or a number for its value, as ssl_key_path: /x has, isn't.
+	secret := func(k string) bool { return r.secretVia[k] || r.secretNames[k] && r.secretDefault(k) }
+	for _, m := range []map[string]bool{r.secretNames, r.secretVia} {
+		for k := range m {
+			if secret(k) {
+				c.res.secretReads[k] = true
+			}
+		}
+	}
+	// And every name a secret's value reads, the role's or not: a caller's
+	// var it's built from holds the secret too (#2220).
+	for _, src := range r.tieSrcs {
+		for _, kv := range pairs(src) {
+			if secret(kv[0].Value) {
+				scalarsIn(kv[1], func(s string) { jinjaNames(s, false, func(n string) { c.res.secretReads[n] = true }) })
+			}
+		}
+	}
+	c.res.roleCalls, c.res.readsVars, c.res.ties = r.calls, r.sink != nil && r.sink.walked, nameEdges(r.tieSrcs...)
+	for k, v := range r.ties {
+		c.res.ties[k] = append(c.res.ties[k], v...)
+	}
+	// What its tasks set and read, by their shape; see taskWalker.
+	g := &secretGraph{edges: c.res.ties, seeds: c.res.secretReads}
+	w := newTaskWalker(g, roleTaskFiles(r.taskFiles, c.taskFileAt), func(string) bool { return true })
+	for _, f := range r.taskFiles {
+		c.res.hides = w.file(f, false) || c.res.hides
+	}
+	c.res.factMods = g.factMods
+	c.res.hides = c.res.hides || len(r.hidden) > 0
 	for k, n := range r.secrets {
 		c.res.sensitive[k] = n > 0
 	}
@@ -1353,8 +1434,8 @@ func (c *converter) otherVarFiles() map[string][]string {
 // or f. It's empty when there's none.
 func entryFile(dir, sub, f string) string {
 	names := []string{f}
-	if ext := filepath.Ext(f); ext != ".yml" && ext != ".yaml" {
-		names = []string{f + ".yml", f + ".yaml", f}
+	if ext := filepath.Ext(f); ext != ".yml" && ext != ".yaml" && ext != ".json" {
+		names = []string{f + ".yml", f + ".yaml", f + ".json", f}
 	}
 	for _, n := range names {
 		rel := filepath.ToSlash(filepath.Join(sub, n))
@@ -1365,11 +1446,15 @@ func entryFile(dir, sub, f string) string {
 	return ""
 }
 
-// main reads a role's sub/main.yml, or .yaml, or main, as Ansible does,
-// returning the document and the file it read. With an entry for sub, it
-// reads that file instead.
+// roleMainNames are the names Ansible reads a role's tasks, handlers,
+// meta, defaults or vars from, in its order (#2220 rescan 39).
+var roleMainNames = []string{"main.yml", "main.yaml", "main.json", "main"}
+
+// main reads a role's sub/main.yml, or .yaml, .json, or main, as Ansible
+// does, returning the document and the file it read. With an entry for
+// sub, it reads that file instead.
 func (c *converter) main(body *hclwrite.Body, sub string) (*yaml.Node, string) {
-	names := []string{"main.yml", "main.yaml", "main"}
+	names := roleMainNames
 	if f, ok := c.entry[sub]; ok {
 		names = []string{strings.TrimPrefix(entryFile(c.dir, sub, f), sub+"/")}
 	}
@@ -1778,12 +1863,40 @@ func (in *input) copy(p string) {
 
 // pairs lists a mapping's keys and values in the order they're written.
 func pairs(n *yaml.Node) [][2]*yaml.Node {
-	if n == nil || n.Kind != yaml.MappingNode {
+	return mergedPairs(n, map[*yaml.Node]bool{})
+}
+
+// mergedPairs are n's key and value pairs with a YAML merge key's mappings
+// merged in, as Ansible's loader merges them: n's own keys win, then the
+// mappings in the order a merge key lists them (#2220 rescan 32).
+func mergedPairs(n *yaml.Node, seen map[*yaml.Node]bool) [][2]*yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode || seen[n] {
 		return nil
 	}
-	var out [][2]*yaml.Node
+	seen[n] = true
+	defer delete(seen, n)
+	var out, merged [][2]*yaml.Node
+	have := map[string]bool{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		out = append(out, [2]*yaml.Node{n.Content[i], n.Content[i+1]})
+		k, v := n.Content[i], n.Content[i+1]
+		if isMergeKey(k) {
+			from := []*yaml.Node{deref(v)}
+			if d := deref(v); d != nil && d.Kind == yaml.SequenceNode {
+				from = d.Content
+			}
+			for _, m := range from {
+				merged = append(merged, mergedPairs(deref(m), seen)...)
+			}
+			continue
+		}
+		have[k.Value] = true
+		out = append(out, [2]*yaml.Node{k, v})
+	}
+	for _, kv := range merged {
+		if !have[kv[0].Value] {
+			have[kv[0].Value] = true
+			out = append(out, kv)
+		}
 	}
 	return out
 }
@@ -1813,7 +1926,7 @@ func readme(base, name string, review int, order []string, defaults map[string]*
 	fmt.Fprintf(&b, "## Usage\n\n```hcl\nmodule %q {\n  source = \"./circuit-%s\"\n\n  hosts = {\n    web1 = \"203.0.113.10\"\n  }\n\n  ssh_private_key_file = \"~/.ssh/id_ed25519\"\n", name, name)
 	if len(withheld) > 0 {
 		// Their defaults were secrets, so the converter left them out.
-		b.WriteString("\n  # Secrets the role kept as defaults; set them yourself.\n")
+		b.WriteString("\n  # Values the role withholds, secrets or ones free text such as a command line or a template reads; set them yourself.\n")
 		for _, k := range withheld {
 			fmt.Fprintf(&b, "  %s = var.%s\n", k, k)
 		}
@@ -1833,7 +1946,7 @@ func readme(base, name string, review int, order []string, defaults map[string]*
 		}
 		switch {
 		case secret(k):
-			fmt.Fprintf(&b, "| `%s` | (secret: set it yourself) |\n", k)
+			fmt.Fprintf(&b, "| `%s` | (withheld: set it yourself) |\n", k)
 			continue
 		case computed[k] != "":
 			// Built from other defaults, as local.k.
@@ -1905,7 +2018,28 @@ func secretNodeSeen(k string, n *yaml.Node, seen map[nodeName]bool) bool {
 			}
 		}
 	case yaml.SequenceNode:
+		// Its scalars joined, as a command's words are: ["--password", "x"]
+		// is one (#2220 rescan 45).
+		if nodeGate(n) != "" {
+			return true
+		}
+		// Its plain values' own tests don't turn on k: kept for a big
+		// list many names alias; k's name test still runs on each.
+		named := secretName(k)
+		if memoBool("\x00plainsecret", n, func() bool {
+			for _, c := range n.Content {
+				if c = deref(c); c != nil && c.Kind == yaml.ScalarNode && (c.Value == vaultMark || strings.HasPrefix(c.Tag, "!vault") || convert.LooksSecret(c.Value) || textGate([]string{c.Value}) != "") {
+					return true
+				}
+			}
+			return false
+		}) {
+			return true
+		}
 		for _, c := range n.Content {
+			if d := deref(c); d != nil && d.Kind == yaml.ScalarNode && !named {
+				continue // its tests are the memo's
+			}
 			if secretNodeSeen(k, c, seen) {
 				return true
 			}
@@ -1921,7 +2055,9 @@ func secretNodeSeen(k string, n *yaml.Node, seen map[nodeName]bool) bool {
 // a password's URL, as a webhook's, is the secret.
 func secretDefaultText(k, v string) bool {
 	w := lastWord(k)
-	if convert.LooksSecret(v) {
+	// The same as a step's text: a default a step would refuse to write
+	// isn't written as a default either (#2220 rescan 44).
+	if convert.LooksSecret(v) || textGate([]string{v}) != "" {
 		return true
 	}
 	return secretName(k) && v != "" && !wholeNumber.MatchString(v) && !yaml11Bool.MatchString(v) && !realPath(v) &&
@@ -2211,4 +2347,19 @@ func (r *role) isFamilyInclude(node *yaml.Node, file string) bool {
 		}
 	}
 	return slices.Contains(r.familyIncludeAt, fmt.Sprintf("%s:%d", file, node.Line))
+}
+
+// roleHasDeps reports whether a role's meta names dependencies: under
+// -role they're outside what the converter reads, so they could do
+// anything with what the role passes them (#2220 rescan 39).
+func roleHasDeps(root *os.Root) bool {
+	for _, n := range roleMainNames {
+		b, err := fs.ReadFile(root.FS(), "meta/"+n)
+		if err != nil {
+			continue
+		}
+		var doc yaml.Node
+		return parse(b, &doc) != nil || len(doc.Content) > 0 && len(seq(mapping(doc.Content[0])["dependencies"])) > 0
+	}
+	return false
 }

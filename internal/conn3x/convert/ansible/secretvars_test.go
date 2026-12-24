@@ -164,7 +164,7 @@ func TestSecretGraph(t *testing.T) {
 		"no_log vars alias": {"defaults/main.yml": "code: ZZS1\n",
 			"tasks/main.yml": "- name: a\n  vars: &c {z: \"{{ code }}\"}\n  file: {path: /tmp/x, state: absent}\n" + reg("x") + "  vars: *c\n"},
 		"no_log merge": {"defaults/main.yml": "code: ZZS1\n",
-			"tasks/main.yml": "- &t\n  name: a\n  lineinfile: {path: /etc/x, line: \"{{ code }}\"}\n- <<: *t\n  no_log: true\n"},
+			"tasks/main.yml": "- &t\n  name: a\n  file: {path: \"/opt/{{ code }}\", state: directory}\n- <<: *t\n  no_log: true\n"},
 		"no_log debug var":    {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": "- no_log: true\n  debug: {var: code}\n"},
 		"no_log until":        {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": reg("x") + "  register: o\n  until: o.stdout == code\n"},
 		"no_log key Jinja":    {"defaults/main.yml": "code: ZZS1\n", "tasks/main.yml": "- no_log: true\n  set_fact: {\"{{ code }}_x\": 1}\n"},
@@ -235,22 +235,25 @@ func TestNoLogPlanRead(t *testing.T) {
 	}
 }
 
-// What no_log doesn't cover keeps its default: a when on a no_log task,
-// a task that turns its block's no_log off (#2194), and what a no_log
-// template found in the role's own directory doesn't read (#2200).
+// What no_log doesn't cover kept its default under the per-name scan: a
+// when on a no_log task, a task that turns its block's no_log off (#2194),
+// and what a no_log template doesn't read (#2200). The no_log gate now
+// withholds them all (#2220 rescan 15).
 func TestNoLogKeeps(t *testing.T) {
 	for name, task := range map[string]string{
 		"when":         "- name: r\n  no_log: true\n  community.general.redhat_subscription: {activationkey: \"{{ code }}\", org_id: '1'}\n  when: flag == 'on'\n",
 		"template":     "- name: t\n  no_log: true\n  template: {src: t.j2, dest: /etc/x}\n",
-		"no_log false": "- no_log: true\n  block:\n    - name: l\n      no_log: false\n      lineinfile: {path: /etc/x, line: \"{{ flag }}\"}\n",
+		"no_log false": "- no_log: true\n  block:\n    - name: l\n      no_log: false\n      file: {path: \"/opt/{{ flag }}\", state: directory}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			res, err := ConvertRole(writeRole(t, map[string]string{"defaults/main.yml": "code: a\nflag: \"on\"\n", "tasks/main.yml": task, "t.j2": "{{ code }}\n"}))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(res.Files["README.md"]), "`flag` | `\"on\"`") {
-				t.Errorf("flag lost its default:\n%s", res.Files["README.md"])
+			// no_log anywhere in the role now withholds every default
+			// (#2220 rescan 15), where the per-name scan kept flag.
+			if strings.Contains(string(res.Files["README.md"]), "`flag` | `\"on\"`") {
+				t.Errorf("flag kept its default:\n%s", res.Files["README.md"])
 			}
 		})
 	}
