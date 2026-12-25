@@ -214,13 +214,13 @@ func applyLocale(ctx context.Context, req providers.ApplyResourceChangeRequest) 
 
 func localeGenSchema() providers.Schema {
 	return providers.Schema{Block: &configschema.Block{
-		Description: "A generated locale, without changing the host's LANG. Generates on Debian and Ubuntu with locale-gen; on the Red Hat family, add a package step for its glibc-langpack instead.",
+		Description: "A generated locale, without changing the host's LANG. On Debian and Ubuntu, enables the locale in /etc/locale.gen and builds it with localedef; on the Red Hat family, add a package step for its glibc-langpack instead.",
 		Attributes: map[string]*configschema.Attribute{
 			"id":        {Type: cty.String, Computed: true},
 			"revision":  revisionAttr(),
 			"name":      {Type: cty.String, Required: true, Description: "Locale name, such as de_DE.UTF-8."},
 			"state":     {Type: cty.String, Optional: true, Description: "\"present\" (default) generates the locale if missing; \"absent\" removes it."},
-			"on_remove": {Type: cty.String, Optional: true, Computed: true, Description: "\"forget\" (default) leaves the locale as it is, \"delete\" removes it on hosts with locale-gen and warns and forgets on the Red Hat family."},
+			"on_remove": {Type: cty.String, Optional: true, Computed: true, Description: "\"forget\" (default) leaves the locale as it is, \"delete\" removes it on hosts with locale-gen and warns and forgets on the Red Hat family or for built-in locales."},
 			"in_sync":   {Type: cty.Bool, Computed: true, Description: "Whether the locale is generated, or absent, as wanted."},
 		},
 		BlockTypes: map[string]*configschema.NestedBlock{"ssh": connectionBlock()},
@@ -278,7 +278,7 @@ func applyLocaleGen(ctx context.Context, req providers.ApplyResourceChangeReques
 			g := localeGenFrom(prior)
 			g.Absent = true
 			err := system.ApplyLocaleGen(ctx, h, g)
-			if errors.Is(err, system.ErrNoLocaleGen) {
+			if errors.Is(err, system.ErrNoLocaleGen) || errors.Is(err, system.ErrBuiltinLocale) {
 				destroyWarn = fmt.Sprintf("locale_gen %s: %s; leaving the locale and forgetting the step", g.Name, err)
 				return nil
 			}

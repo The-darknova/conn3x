@@ -39,7 +39,7 @@ step "german_locale" {
 
 ## Removal
 
-`on_remove` defaults to `"forget"`, which leaves the locale as it is when you delete the step from your circuit. Set `on_remove = "delete"` to remove the generated locale on destroy. On hosts without `locale-gen` (such as the Red Hat family), destroying with `on_remove = "delete"` warns that the locale can't be removed without `locale-gen` and forgets the step rather than failing destroy.
+`on_remove` defaults to `"forget"`, which leaves the locale as it is when you delete the step from your circuit. Set `on_remove = "delete"` to remove the generated locale on destroy. On hosts without `locale-gen` (such as the Red Hat family), or for built-in locales (`C`, `POSIX`, `C.UTF-8`), destroying with `on_remove = "delete"` warns and forgets the step rather than failing destroy.
 
 ## From Ansible
 

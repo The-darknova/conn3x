@@ -256,6 +256,10 @@ const localeGenPath = "/etc/locale.gen"
 // the Red Hat family where locales come from glibc-langpack-* packages.
 var ErrNoLocaleGen = errors.New("locale-gen isn't installed")
 
+// ErrBuiltinLocale is returned when trying to remove a locale glibc always
+// ships (C, POSIX, C.UTF-8).
+var ErrBuiltinLocale = errors.New("locale is built in")
+
 // isBuiltinLocale reports whether name is a locale glibc always ships and
 // can't be removed by locale_gen.
 func isBuiltinLocale(name string) bool {
@@ -548,11 +552,13 @@ ${i18n:+env I18NPATH="$i18n"} localedef -i "$input" -c -f "$charset" ${alias:+-A
 // ApplyLocaleGen generates name on the host, or removes it when Absent is
 // true. On Debian and Ubuntu, generating enables the locale in /etc/locale.gen
 // and builds just that locale with localedef so unrelated compiled locales
-// stay intact; removing comments it out in /etc/locale.gen and deletes only
-// that locale with localedef --delete-from-archive (refusing built-in or
-// package-owned locales without touching package files). On the Red Hat family
-// there is no locale-gen, so it fails with ErrNoLocaleGen naming the
-// glibc-langpack-* package to manage with a package step instead.
+// stay intact; removing comments it out in /etc/locale.gen (even when not
+// currently compiled, so a later full locale-gen won't rebuild it) and deletes
+// only that locale with localedef --delete-from-archive. Built-in locales
+// fail with ErrBuiltinLocale, and package-owned locales fail without touching
+// package files. On the Red Hat family there is no locale-gen, so it fails
+// with ErrNoLocaleGen naming the glibc-langpack-* package to manage with a
+// package step instead.
 func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 	if err := g.Validate(); err != nil {
 		return err
@@ -561,11 +567,14 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 	if err != nil {
 		return err
 	}
-	if have == !g.Absent {
+	if !g.Absent && have {
 		return nil
 	}
 	if g.Absent && isBuiltinLocale(g.Name) {
-		return fmt.Errorf("locale %s is built in and can't be removed", g.Name)
+		if !have {
+			return nil
+		}
+		return fmt.Errorf("locale %s is built in and can't be removed (%w)", g.Name, ErrBuiltinLocale)
 	}
 
 	res, err := r.Run(ctx, "if [ -L /etc/locale.gen ]; then echo symlink; else command -v locale-gen || true; fi", nil)
@@ -580,6 +589,9 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 		return errors.New("/etc/locale.gen is a symbolic link; refusing to overwrite it")
 	}
 	if localeGenBin == "" {
+		if g.Absent && !have {
+			return nil
+		}
 		if isBuiltinLocale(g.Name) {
 			return fmt.Errorf("locale %s isn't installed (%w)", g.Name, ErrNoLocaleGen)
 		}
@@ -606,6 +618,14 @@ func ApplyLocaleGen(ctx context.Context, r modules.Runner, g LocaleGen) error {
 	}
 
 	if g.Absent {
+		if !have {
+			if a.Exists {
+				if updated, changed, _ := editLocaleGen(a.Content, g.Name, true); changed {
+					return file.Apply(ctx, r, file.Desired{Path: localeGenPath, Content: updated, Mode: mode, Owner: owner, Group: group})
+				}
+			}
+			return nil
+		}
 		return removeLocaleGen(ctx, r, g.Name, a, mode, owner, group)
 	}
 

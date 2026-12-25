@@ -162,3 +162,33 @@ func TestLocaleGenDestroyWithoutLocaleGenWarnsAndForgets(t *testing.T) {
 		t.Fatalf("diagnostics = %v, want single warning naming glibc-langpack-de", resp.Diagnostics)
 	}
 }
+
+// Destroying a built-in locale with on_remove = "delete" warns and forgets
+// the step rather than blocking destroy.
+func TestLocaleGenDestroyBuiltinWarnsAndForgets(t *testing.T) {
+	h := unitHost(t, (&unitScripts{}).
+		on("locale -a", "C\nC.utf8\nPOSIX\n").
+		answer)
+	schema := localeGenSchema()
+	prior := eosStep("conn3x_locale_gen", map[string]cty.Value{
+		"id":        cty.StringVal("127.0.0.1:locale_gen:C.UTF-8"),
+		"name":      cty.StringVal("C.UTF-8"),
+		"state":     cty.StringVal("present"),
+		"on_remove": cty.StringVal(onRemoveDelete),
+		"in_sync":   cty.True,
+	}, h)
+	resp := applyLocaleGen(context.Background(), providers.ApplyResourceChangeRequest{
+		PriorState:   prior,
+		PlannedState: cty.NullVal(schema.Block.ImpliedType()),
+		Config:       cty.NullVal(schema.Block.ImpliedType()),
+	})
+	if resp.Diagnostics.HasErrors() {
+		t.Fatalf("destroy failed for built-in locale: %v", resp.Diagnostics.Err())
+	}
+	if !resp.NewState.IsNull() {
+		t.Fatalf("NewState = %#v, want null", resp.NewState)
+	}
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Severity() != tfdiags.Warning || !strings.Contains(resp.Diagnostics[0].Description().Summary, "built in") {
+		t.Fatalf("diagnostics = %v, want single warning mentioning built in", resp.Diagnostics)
+	}
+}

@@ -567,8 +567,35 @@ func TestApplyLocaleGen(t *testing.T) {
 	t.Run("absent built-in C.UTF-8 fails cleanly even on Red Hat", func(t *testing.T) {
 		h := &localeGenHost{locales: []string{"C", "C.utf8", "POSIX"}}
 		err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "C.UTF-8", Absent: true})
-		if err == nil || !strings.Contains(err.Error(), "built in") || strings.Contains(err.Error(), "glibc-langpack-C") {
-			t.Fatalf("err = %v, want built-in refusal without glibc-langpack-C", err)
+		if err == nil || !errors.Is(err, ErrBuiltinLocale) || !strings.Contains(err.Error(), "built in") || strings.Contains(err.Error(), "glibc-langpack-C") {
+			t.Fatalf("err = %v, want built-in refusal wrapping ErrBuiltinLocale without glibc-langpack-C", err)
+		}
+	})
+
+	t.Run("absent comments out uncompiled entry in /etc/locale.gen without running localedef", func(t *testing.T) {
+		h := &localeGenHost{
+			locales:     []string{"C", "C.utf8", "POSIX"},
+			localeGen:   "/usr/sbin/locale-gen",
+			fileExists:  true,
+			fileContent: "de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n",
+		}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8", Absent: true}); err != nil {
+			t.Fatal(err)
+		}
+		if h.fileContent != "# de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n" {
+			t.Fatalf("fileContent = %q", h.fileContent)
+		}
+		for _, cmd := range h.ran {
+			if strings.Contains(cmd, "localedef") {
+				t.Fatalf("ran localedef when locale was not compiled: %s", cmd)
+			}
+		}
+	})
+
+	t.Run("absent on missing locale without locale-gen is a no-op", func(t *testing.T) {
+		h := &localeGenHost{locales: []string{"C", "C.utf8", "POSIX"}}
+		if err := ApplyLocaleGen(ctx, h, LocaleGen{Name: "de_DE.UTF-8", Absent: true}); err != nil {
+			t.Fatalf("err = %v, want nil", err)
 		}
 	})
 
